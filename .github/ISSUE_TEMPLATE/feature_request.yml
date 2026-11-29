@@ -1,0 +1,35 @@
+# Copyright (c) 2026 Ansel
+# SPDX-License-Identifier: MPL-2.0
+name: 功能建议 / Feature request
+description: 提出新能力、交互优化或工作流改进建议 / Suggest an enhancement or workflow improvement
+body:
+  - type: markdown
+    attributes:
+      value: "欢迎提出能真实改善视频收集、本地转写、文稿整理或 Agent 协作的建议。Please describe the real workflow problem before proposing a UI or API change."
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景 / Use case
+      description: 你正在处理什么内容、遇到了什么卡点？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed behavior
+      description: 你希望 FoilPage 如何表现（桌面端 / 扩展 / CLI / MCP）？
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 涉及模块 / Area
+      options:
+        - 桌面端界面与交互 (Desktop UI/UX)
+        - 本地转写与模型 (Whisper / GPU)
+        - AI 整理与精简改写 (AI Polish / Distill)
+        - 浏览器扩展与链接下载 (Extension / Downloader)
+        - Agent CLI / MCP
+        - 其他 (Other)
+    validations:
+      required: true

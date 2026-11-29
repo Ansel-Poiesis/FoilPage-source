@@ -21,8 +21,8 @@ def operation_arguments(name):
     for key, (schema, required) in OPERATIONS[name].fields.items():
         if not required:
             continue
-        result[key] = {"string": "fixture", "boolean": True, "object": {"theme": "sage"},
-                       "array": ["fixture"]}[schema["type"]]
+        result[key] = {"string": "fixture", "boolean": True, "integer": 15,
+                       "object": {"theme": "sage"}, "array": ["fixture"]}[schema["type"]]
         if key in ("zip_path", "dest_path", "candidate_path"):
             result[key] = "C:/agent-fixtures/test.zip"
         elif key in ("paths", "outputs", "downloads"):

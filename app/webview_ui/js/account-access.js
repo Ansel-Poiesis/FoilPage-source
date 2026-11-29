@@ -5,6 +5,7 @@
 window.AccountAccess = (() => {
   let expiryTimer = 0;
   let restoration = null;
+  let wasVerified = false;
   function allowed() {
     const access = AppState.settings?.account_access;
     return access?.allowed === true && Number.isFinite(access.expires_at)
@@ -12,22 +13,23 @@ window.AccountAccess = (() => {
   }
   function sync() {
     clearTimeout(expiryTimer);
-    document.body.dataset.accountAccess = allowed() ? 'verified' : 'required';
+    const verified = allowed();
+    document.body.dataset.accountAccess = verified ? 'verified' : 'guest';
     document.querySelectorAll('.nav-row').forEach(button => {
-      const locked = !allowed() && !['setup','subscription','settings','faq'].includes(button.dataset.page);
-      button.disabled = locked;
-      if(locked){button.setAttribute('aria-disabled','true');button.setAttribute('aria-description','请先登录');}
-      else {button.removeAttribute('aria-disabled');button.removeAttribute('aria-description');}
-      button.classList.toggle('account-locked', locked);
+      button.disabled = false;
+      button.removeAttribute('aria-disabled');
+      button.removeAttribute('aria-description');
+      button.classList.remove('account-locked');
     });
-    if (allowed()) {
+    if (verified) {
+      wasVerified = true;
       const remaining = AppState.settings.account_access.expires_at * 1000 - Date.now();
       expiryTimer = setTimeout(sync, Math.min(remaining + 1, 2147483647));
-    } else if (window.__appReady && AppState.currentView === 'setup') {
-      window.Setup?.showStep('login');
-    } else if (window.__appReady && !['subscription','settings','faq'].includes(AppState.currentView)) {
-      switchView('setup');
-      window.Setup?.showStep('login');
+    } else if (wasVerified && window.__appReady) {
+      wasVerified = false;
+      if (typeof toast === 'function' && AppState.currentView !== 'setup') {
+        toast('账号登录已失效，已切换为本地游客模式（本地转写与文稿不受影响）');
+      }
     }
     window.Setup?.refreshAccount?.();
     window.Subscription?.syncState?.();

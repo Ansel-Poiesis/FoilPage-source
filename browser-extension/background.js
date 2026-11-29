@@ -1960,18 +1960,18 @@ function submissionFailureNotice(error) {
   const code = String(error?.code || "");
   const failure = errorInfo(code, error?.status, error?.retryable);
   const detail = safeFailureText(error?.message || "", 160);
-  if (code === "login_required") return "请先在 FoilPage 桌面端登录，再回到本页重试下载。";
+  if (code === "login_required") return "当前操作需要登录账号，请在 FoilPage 桌面端登录后再试。";
   if (needsDesktopConnection(code)) {
-    return "浏览器扩展尚未连接或连接已失效。请在 FoilPage「浏览器」页允许连接，再打开扩展重新连接。";
+    return "扩展尚未配对或授权已失效。请在 FoilPage「浏览器」页点击「允许连接」，再打开扩展点「连接 FoilPage」重新连接。";
   }
   if (code === "douyin_verification_required") {
-    return "抖音要求网页校验。请在当前视频页完成验证，确认能播放后再点下载。";
+    return "抖音触发了页面校验。请在当前视频页完成验证、确认画面正常播放后再点下载。";
   }
   if (failure.category === "connection") {
-    return "FoilPage 桌面端未连接。请打开或重启 FoilPage，确认它在运行后回到本页再点「下载」。";
+    return "未检测到运行中的 FoilPage。请先打开电脑上的 FoilPage 应用，启动后回到本页点「下载」即可。";
   }
-  if (detail) return `下载任务未能创建：${detail}。请到 FoilPage 任务页查看原因后重试。`;
-  return "下载任务未能创建。请确认 FoilPage 桌面端正在运行；仍失败请到 FoilPage 任务页查看原因。";
+  if (detail) return `未能提交下载：${detail}。可打开 FoilPage 任务页查看原因，或刷新视频页后重试。`;
+  return "未能提交下载。请确认电脑上的 FoilPage 正在运行，或打开 FoilPage 任务页查看原因。";
 }
 
 

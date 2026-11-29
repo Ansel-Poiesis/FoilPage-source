@@ -25,7 +25,6 @@ from engine.download_store import DownloadNotFoundError, DownloadStateError
 from engine.downloader import DownloadAdapterError
 from engine.media_store import MediaTypeError
 from engine.account_access import AccountLoginRequired
-from engine.account_access import require_account_access
 from engine.agent_protocol import AGENT_MAX_BODY_BYTES, AGENT_PROTOCOL_VERSION, derive_agent_token
 
 API_VERSION = "1"
@@ -148,7 +147,7 @@ def _bundled_extension_revision() -> str:
 # each. Keep the loopback request bounded while allowing that declared limit.
 MAX_BODY_BYTES = 384 * 1024
 EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
-PAIRING_WINDOW_SECONDS = 120
+PAIRING_WINDOW_SECONDS = 300
 _CAPTURE_DIAGNOSTIC_REASONS = {
     "video_id_unrecognized",
     "main_world_missing",
@@ -478,7 +477,8 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
 
 class LocalApiServer:
     def _require_work_account(self) -> dict:
-        return require_account_access(dict(self.controller.settings), self.controller.settings_store.base_dir)
+        # 2026-11-29：游客模式开放本地下载与浏览器扩展提交，不再强制要求云端账号登录。
+        return {"required": False, "allowed": True, "guest": True}
 
     def __init__(
         self,
@@ -917,7 +917,9 @@ class LocalApiServer:
                 return
 
             def _desktop_login_origin(self) -> bool:
-                return (self.headers.get_all('Origin') == ['https://foilpage.early-snipe-7202.chatgpt.site']
+                origins = self.headers.get_all('Origin') or []
+                allowed = ('https://foilpage.keeppoiesis.com', 'https://foilpage.early-snipe-7202.chatgpt.site')
+                return (len(origins) == 1 and origins[0] in allowed
                         and self.headers.get_all('Host') == [f'127.0.0.1:{owner.address[1]}']
                         and not urlsplit(self.path).query)
 

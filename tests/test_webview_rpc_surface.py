@@ -140,8 +140,12 @@ def test_actual_rpc_import_and_settings_preserve_real_parameters_and_results(rpc
 def test_actual_rpc_keeps_business_gate_and_validation_exception(rpc_surface, tmp_path):
     window, bridge, controller, settings, _ = rpc_surface
     controller.save_settings({"account_login_token": ""})
-    is_error, result = dispatch(window, "import_files", [[str(tmp_path / "never-imported.wav")]])
-    assert not is_error and result == {"ok": False, "code": "login_required", "error": "请先登录 FoilPage，登录后继续"}
+    # Guest local-first mode allows local import RPCs without cloud login;
+    # cloud/payment RPCs strictly enforce login_required.
+    is_error, local_result = dispatch(window, "import_files", [[str(tmp_path / "never-imported.wav")]])
+    assert not is_error and local_result.get("code") != "login_required"
+    is_error, result = dispatch(window, "list_alipay_orders", [])
+    assert not is_error and result == {"ok": False, "code": "login_required", "error": "请先登录 FoilPage"}
     assert controller.queue.list_jobs() == [] and controller.media.list_media() == []
     before = settings.load()
     is_error, error = dispatch(window, "save_settings", [{"font_scale": "invalid-fixture-scale"}])

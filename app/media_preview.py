@@ -52,6 +52,11 @@ class MediaPreviewServer:
         self._task_covers: dict[str, list[Path]] = {}
         self._server = None
 
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._server is not None
+
     def _source(self, media_id: str):
         if not re.fullmatch(r"[a-f0-9]{12,64}", media_id):
             raise FileNotFoundError
@@ -195,6 +200,8 @@ class MediaPreviewServer:
         fingerprint = hashlib.sha256(f"v2:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
         target = self.cache_dir / f"{fingerprint}.jpg"
         with self._lock:
+            if fingerprint not in self._covers and len(self._covers) >= 512:
+                self._covers.pop(next(iter(self._covers)))
             lock = self._covers.setdefault(fingerprint, threading.Lock())
         with lock:
             if target.is_file():
@@ -214,7 +221,10 @@ class MediaPreviewServer:
                     quality=6,
                 )
             if not frames:
-                self._failed_covers.add(fingerprint)
+                with self._lock:
+                    if len(self._failed_covers) >= 512:
+                        self._failed_covers.clear()
+                    self._failed_covers.add(fingerprint)
                 return None
             import base64
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -231,6 +241,9 @@ class MediaPreviewServer:
     def stop(self) -> None:
         with self._lock:
             server, self._server = self._server, None
+            self._task_covers.clear()
+            self._covers.clear()
+            self._failed_covers.clear()
         if server:
             server.shutdown()
             server.server_close()

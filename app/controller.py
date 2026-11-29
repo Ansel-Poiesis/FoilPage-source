@@ -82,8 +82,20 @@ class AppController:
         from engine.retention import FailedTaskRetention
         self.video_catalog = VideoCatalog(self.media)
         self.failed_task_retention = FailedTaskRetention(self.settings["database_path"])
+        self._work_enqueued_callback = None
         self._backfill_download_titles()
         self._recover_browser_downloads()
+
+    def set_work_enqueued_callback(self, callback) -> None:
+        self._work_enqueued_callback = callback
+
+    def _emit_work_enqueued(self, kind: str = "transcription") -> None:
+        callback = getattr(self, "_work_enqueued_callback", None)
+        if callable(callback):
+            try:
+                callback(kind=kind)
+            except Exception:
+                _LOG.exception("work_enqueued callback failed")
 
     def _require_writable(self) -> None:
         if getattr(self, "_backup_restore_blocked", False):
@@ -386,12 +398,16 @@ class AppController:
             return self.queue.set_tags(job_id, tags)
 
     def _document_path(self, job_id: str, tab: str) -> Path:
-        if tab not in ("final", "raw"):
-            raise ValueError("仅整理稿和原始转写可以编辑")
+        if tab not in ("final", "raw", "distill"):
+            raise ValueError("仅整理稿、原始转写和精简稿可以编辑")
         job = self.queue.get_job(job_id)
         if job is None or job.get("status") != "done":
             raise QueueStateError("仅已完成任务可以编辑")
-        value = job.get("final_path" if tab == "final" else "raw_path")
+        if tab == "distill":
+            manifest = self.queue.get_manifest(job_id) or {}
+            value = manifest.get("distill_path") if manifest.get("distill_status") == "done" else None
+        else:
+            value = job.get("final_path" if tab == "final" else "raw_path")
         if not value or not self.settings.get("output_dir"):
             raise DocumentUnavailableError("文本文件不可用")
         path = Path(str(value)).expanduser()
@@ -432,8 +448,8 @@ class AppController:
         self, job_id: str, tab: str, text: str, *, expected_revision: str | None = None,
     ) -> dict:
         """Atomically update a completed Markdown asset owned by the output folder."""
-        if tab not in ("final", "raw"):
-            raise ValueError("仅整理稿和原始转写可以编辑")
+        if tab not in ("final", "raw", "distill"):
+            raise ValueError("仅整理稿、原始转写和精简稿可以编辑")
         if not isinstance(text, str):
             raise ValueError("文本格式无效")
         encoded = text.encode("utf-8")
@@ -702,7 +718,11 @@ class AppController:
         if manifest and manifest.get("segments_path"):
             assets.add(segments_file(manifest["segments_path"]))
         if manifest:
-            for key, extensions in (("translation_path", {".md"}), ("translation_segments_path", {".json"})):
+            for key, extensions in (
+                ("translation_path", {".md"}),
+                ("translation_segments_path", {".json"}),
+                ("distill_path", {".md"}),
+            ):
                 if manifest.get(key):
                     assets.add(owned_file(manifest[key], extensions))
 
@@ -721,9 +741,14 @@ class AppController:
                 generated_translation = re.compile(
                     re.escape(stem) + r"_译文_(?:zh|en)(?:\.(?:[a-f0-9]{24}|[a-f0-9]{32}))?\.(?:md|segments\.json)"
                 )
+                generated_distill = re.compile(
+                    re.escape(stem) + r"_精简(?:\.(?:[a-f0-9]{24}|[a-f0-9]{32}))?\.md"
+                )
                 for path in job_dir.iterdir():
                     if generated_translation.fullmatch(path.name):
                         assets.add(owned_file(str(path), {".md", ".json"}))
+                    elif generated_distill.fullmatch(path.name):
+                        assets.add(owned_file(str(path), {".md"}))
         if assets and job_dir.is_dir():
             stems = {path.stem for path in assets}
             for path in job_dir.iterdir():
@@ -1040,6 +1065,8 @@ class AppController:
             })
             active_sources.add(item["source_path"])
             result.created.append(job_id)
+        if result.created:
+            self._emit_work_enqueued("transcription")
         return result
 
     def cancel_jobs(self, job_ids: list[str]) -> None:
@@ -1083,6 +1110,8 @@ class AppController:
                 requeued.append(job_id)
             except QueueStateError:
                 continue
+        if requeued:
+            self._emit_work_enqueued("transcription")
         return requeued
 
     RETRANSCRIBE_MODES = ("default", "raw", "article")
@@ -1141,6 +1170,8 @@ class AppController:
             })
             active_sources.add(source)
             result.created.append(new_id)
+        if result.created:
+            self._emit_work_enqueued("transcription")
         return result
 
     def save_settings(self, changes: dict) -> dict:
@@ -1154,6 +1185,73 @@ class AppController:
                     raise SettingsValidationError("资料库身份和数据库位置不能通过普通设置更改，请使用资料恢复入口")
                 self.settings = self.settings_store.update(**changes)
                 return self.settings
+
+    def has_pending_transcription(self) -> bool:
+        """Return True if any queued/retryable/running transcription job exists."""
+        try:
+            conn = getattr(self.queue, "_conn", None)
+            lock = getattr(self.queue, "_lock", None)
+            if isinstance(conn, sqlite3.Connection):
+                sql = "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'retryable') LIMIT 1"
+                if lock is not None:
+                    with lock:
+                        return conn.execute(sql).fetchone() is not None
+                return conn.execute(sql).fetchone() is not None
+        except Exception:
+            pass
+        return any(
+            job.get("status") in ("queued", "running", "retryable")
+            for job in self.queue.list_jobs()
+        )
+
+    def has_active_downloads(self) -> bool:
+        """Return True if any in-flight download row exists."""
+        active = ("received", "resolving", "downloading", "awaiting_browser", "imported")
+        try:
+            conn = getattr(self.downloads, "_conn", None)
+            lock = getattr(self.downloads, "_lock", None)
+            if isinstance(conn, sqlite3.Connection):
+                sql = (
+                    "SELECT 1 FROM downloads "
+                    "WHERE status IN ('received', 'resolving', 'downloading', 'awaiting_browser', 'imported') "
+                    "LIMIT 1"
+                )
+                if lock is not None:
+                    with lock:
+                        return conn.execute(sql).fetchone() is not None
+                return conn.execute(sql).fetchone() is not None
+        except Exception:
+            pass
+        return bool(self.downloads.list(active, limit=1))
+
+    def reclaim_memory(self) -> dict[str, int]:
+        """Non-blocking SQLite WAL checkpoint and page-cache shrink across stores."""
+        reclaimed = 0
+        checkpointed = 0
+        seen: set[int] = set()
+        for store in (self.queue, self.downloads, self.media):
+            conn = getattr(store, "_conn", None)
+            if not isinstance(conn, sqlite3.Connection) or id(conn) in seen:
+                continue
+            seen.add(id(conn))
+            lock = getattr(store, "_lock", None)
+            try:
+                if lock is not None:
+                    with lock:
+                        if getattr(self, "_shared_db_connections", False):
+                            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                            checkpointed += 1
+                        conn.execute("PRAGMA shrink_memory")
+                        reclaimed += 1
+                else:
+                    if getattr(self, "_shared_db_connections", False):
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        checkpointed += 1
+                    conn.execute("PRAGMA shrink_memory")
+                    reclaimed += 1
+            except sqlite3.Error:
+                continue
+        return {"connections_reclaimed": reclaimed, "wal_checkpointed": checkpointed}
 
     def close(self) -> None:
         if not self.video_catalog.close(timeout=5):

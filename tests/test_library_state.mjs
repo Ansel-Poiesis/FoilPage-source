@@ -300,17 +300,17 @@ test('document filtering preserves the draft and opening a different result uses
   }finally{await p.close();}
 });
 
-for(const confirmationOpen of [false,true])test(`revocation locks a dirty reader without discarding its draft (${confirmationOpen?'pending confirmation':'editing'})`,async()=>{
+for(const confirmationOpen of [false,true])test(`revocation drops to guest mode without leaving library or discarding its draft (${confirmationOpen?'pending confirmation':'editing'})`,async()=>{
   const p=await open();try {
     await p.locator('#editReaderBtn').click();await p.locator('.reader-editor').fill('# 登录前的草稿');
     const editor=await p.locator('.reader-editor').elementHandle();
     if(confirmationOpen){await p.locator('[data-page=workbench]').click();await p.locator('#discardChanges').waitFor();}
     await p.evaluate(()=>__onState({account_access:{required:true,allowed:false,expires_at:null,reason:'login_required',revision:2}}));
-    assert.equal(await p.evaluate(()=>AppState.currentView),'setup');
-    assert.equal(await p.locator('.modal').count(),0);
-    assert.equal(await p.locator('.reader-editor').isVisible(),false);
+    assert.equal(await p.evaluate(()=>AccountAccess.allowed()),false);
+    assert.equal(await p.evaluate(()=>AppState.currentView),'library');
+    assert.equal(await p.locator('.reader-editor').isVisible(),true);
     assert.equal(await editor.inputValue(),'# 登录前的草稿');
-    await p.evaluate(()=>{AccountAccess.apply({required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified',revision:3});switchView('library');});
+    await p.evaluate(()=>{AccountAccess.apply({required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified',revision:3});});
     assert.equal(await p.locator('.reader-editor').inputValue(),'# 登录前的草稿');
     assert.equal(await p.locator('.reader-editor').evaluate((node,original)=>node===original,editor),true);
     assert.deepEqual(p.errors,[]);
@@ -651,6 +651,60 @@ test('a failed retranslation leaves the earlier whole article readable without f
     await p.getByText('Earlier translation', {exact: true}).waitFor();
     assert.match(await p.locator('#readerTranslationStatus').textContent(), /译自整理稿.*缺少逐段对照数据/);
     assert.equal(await p.locator('.seg-pair').count(), 0);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library AI distillation creates an independent distill tab without overwriting final text', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      window.__distillCalls = [];
+      window.__distillText = '';
+      const read = __MOCK__.get_reader;
+      __MOCK__.distill_text = (id, mode, targetChars, profile, instruction) => {
+        window.__distillCalls.push({id, mode, targetChars, profile, instruction});
+        window.__distillText = mode === 'rewrite_length'
+          ? `# 文本甲（${targetChars}字精简版）\n\n核心改写内容。`
+          : '# 文本甲精华\n\n- 要点一\n- 要点二';
+        Object.assign(__docs.find(d => d.task_id === id), {
+          has_distill: true,
+          distill_mode: mode,
+          distill_target_chars: String(targetChars || ''),
+        });
+        return {ok: true, status: 'done', run_id: 'distill-run-1', mode};
+      };
+      __MOCK__.get_distill_status = () => ({
+        status: window.__distillText ? 'done' : '',
+        running: false,
+        has_distill: Boolean(window.__distillText),
+        mode: window.__distillCalls.at(-1)?.mode || '',
+        target_chars: String(window.__distillCalls.at(-1)?.targetChars || ''),
+      });
+      __MOCK__.get_reader = (id, tab) => tab === 'distill'
+        ? {
+            ok: true, tab: 'distill', text: window.__distillText, path: 'a_精简.md',
+            revision: 'distill-rev-1', distill_mode: window.__distillCalls.at(-1)?.mode || '',
+            distill_target_chars: String(window.__distillCalls.at(-1)?.targetChars || ''),
+          }
+        : read(id, tab);
+    });
+    await p.locator('#distillReaderBtn').click();
+    await p.locator('.distill-mode-grid').waitFor();
+    await p.locator('[data-distill-mode="rewrite_length"]').click();
+    await p.locator('#distillLengthFields').waitFor({state: 'visible'});
+    await p.locator('.distill-presets [data-chars="300"]').click();
+    assert.equal(await p.locator('#distillTargetChars').inputValue(), '300');
+    await p.locator('#distillStart').click();
+    await p.locator('#readerDistillStatus').getByRole('button', {name: '查看精简稿', exact: true}).click();
+    await p.waitForFunction(() => document.querySelector('#readerTabs .seg[data-version="distill"]')?.classList.contains('active'));
+    assert.match(await p.locator('#readerBody').textContent(), /300字精简版/);
+    assert.equal(await p.evaluate(() => __distillCalls.length), 1);
+    assert.equal(await p.evaluate(() => __distillCalls[0].mode), 'rewrite_length');
+    assert.equal(await p.evaluate(() => __distillCalls[0].targetChars), 300);
+    // Original final tab remains intact.
+    await p.locator('#readerTabs .seg[data-version="final"]').click();
+    await p.waitForFunction(() => document.querySelector('#readerBody h1')?.textContent === '文本甲');
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

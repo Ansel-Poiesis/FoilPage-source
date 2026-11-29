@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Callable
 import logging
 import os
@@ -64,11 +64,15 @@ class TrayController:
         show: Callable[[], None],
         quit_app: Callable[[], None],
         version: str | None = None,
+        curb_resources: Callable[[], None] | None = None,
+        wake_services: Callable[[], None] | None = None,
     ) -> None:
         self.icon_path = icon_path
         self.show = show
         self.quit_app = quit_app
         self.version = (version or "").strip()
+        self.curb_resources = curb_resources
+        self.wake_services = wake_services
         self._icon = None
 
     @property
@@ -99,6 +103,20 @@ class TrayController:
                     f"\u6253\u5f00\u58f0\u7b3a{version_suffix}", lambda *_args: self.show(), default=True
                 ),
             ]
+            if self.curb_resources is not None:
+                menu_items.append(
+                    pystray.MenuItem(
+                        "立即收束本地服务与占用",
+                        lambda *_args: Thread(target=self.curb_resources, name="tray-curb", daemon=True).start(),
+                    )
+                )
+            if self.wake_services is not None:
+                menu_items.append(
+                    pystray.MenuItem(
+                        "恢复本地服务",
+                        lambda *_args: Thread(target=self.wake_services, name="tray-wake", daemon=True).start(),
+                    )
+                )
             if self.version:
                 menu_items.append(pystray.MenuItem(f"\u7248\u672c {self.version}", None, enabled=False))
             menu_items.append(

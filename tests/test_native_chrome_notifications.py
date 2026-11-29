@@ -3,8 +3,9 @@
 from xml.etree.ElementTree import fromstring
 
 from app.native_notifications import APP_NAME, toast_xml
-from app.window_chrome import NativeDragController, dpi_pixels, resize_hit
+from app.window_chrome import NativeDragController, RESIZE_EDGE_HITS, begin_window_resize, dpi_pixels, resize_hit
 from types import SimpleNamespace
+from unittest import mock
 
 
 def test_notification_xml_keeps_title_and_original_caption_as_separate_plain_text():
@@ -62,3 +63,24 @@ def test_native_frame_dimensions_scale_with_window_dpi():
     assert dpi_pixels(500, 144) == 750
     assert dpi_pixels(8, 192) == 16
     assert dpi_pixels(8, 0) == 8
+
+
+def test_begin_window_resize_validates_edges_and_posts_nclbuttondown():
+    assert RESIZE_EDGE_HITS == {"w": 10, "e": 11, "n": 12, "nw": 13, "ne": 14, "s": 15, "sw": 16, "se": 17}
+    assert begin_window_resize(0, "se") is False
+    assert begin_window_resize(1234, "center") is False
+
+    fake_user = mock.MagicMock()
+    fake_user.IsZoomed.return_value = 0
+    fake_user.GetCursorPos.return_value = 1
+    fake_user.PostMessageW.return_value = 1
+    with mock.patch("app.window_chrome.os.name", "nt"), mock.patch("app.window_chrome.ctypes.WinDLL", return_value=fake_user):
+        assert begin_window_resize(1234, "se") is True
+        fake_user.ReleaseCapture.assert_called_once_with()
+        fake_user.PostMessageW.assert_called_once_with(1234, 0x00A1, 17, 0)
+
+    fake_user.reset_mock()
+    fake_user.IsZoomed.return_value = 1
+    with mock.patch("app.window_chrome.os.name", "nt"), mock.patch("app.window_chrome.ctypes.WinDLL", return_value=fake_user):
+        assert begin_window_resize(1234, "se") is False
+        fake_user.PostMessageW.assert_not_called()

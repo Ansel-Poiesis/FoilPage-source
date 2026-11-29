@@ -68,6 +68,12 @@ OPERATIONS: dict[str, Operation] = {
     "tasks.retention_preview": _op("get_failed_task_retention", "tasks", "预览失败任务保留策略，不执行删除", read_only=True),
     "application.summary": _op("get_summary", "application", "任务数量与处理汇总", read_only=True),
     "application.worker": _op("get_worker", "application", "后台 Worker 状态", read_only=True),
+    "application.resource_status": _op("get_resource_status", "application", "本地服务与资源占用收束状态", read_only=True),
+    "application.curb_resources": _op("curb_resources_now", "application", "立即或待当前任务结束后收束本地服务与内存占用", {
+        "mode": _field("string", required=False, maximum=24)}),
+    "application.wake_services": _op("wake_local_services", "application", "恢复休眠中的本地服务与 Worker"),
+    "application.service_window": _op("arm_service_window", "application", "开启限时活跃窗口并在到期后自动收束本地服务与占用（0 为取消）", {
+        "minutes": _field("integer"), "mode": _field("string", required=False, maximum=24)}),
     "application.window": _op("get_window_chrome", "application", "窗口状态", read_only=True),
     "application.update_check": _op("check_update", "application", "检查应用更新", read_only=True, external=True),
     "application.quit": _op("quit_app", "application", "正常退出应用及本实例 Worker", destructive=True),

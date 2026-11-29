@@ -153,31 +153,31 @@ def _safe_resolver_error(value: object, *, limit: int = 500) -> str:
 
 
 _CHROME_DOWNLOAD_ERROR_MESSAGES = {
-    "FILE_ACCESS_DENIED": "Chrome 无法写入下载文件，请检查下载目录权限。",
-    "FILE_NO_SPACE": "磁盘空间不足，Chrome 无法保存视频。",
-    "FILE_NAME_TOO_LONG": "Chrome 生成的文件名过长。",
-    "FILE_TOO_LARGE": "视频超过浏览器允许的文件大小。",
-    "FILE_VIRUS_INFECTED": "Chrome 安全扫描判定该文件存在风险。",
-    "FILE_BLOCKED": "Chrome 安全策略阻止了该文件。",
-    "NETWORK_FAILED": "下载连接失败。",
-    "NETWORK_TIMEOUT": "下载连接超时。",
-    "NETWORK_DISCONNECTED": "网络连接中断。",
-    "NETWORK_SERVER_DOWN": "媒体服务器暂时不可达。",
-    "NETWORK_INVALID_REQUEST": "浏览器发出的下载请求无效。",
-    "SERVER_FAILED": "媒体服务器拒绝或中止了下载请求。",
-    "SERVER_NO_RANGE": "媒体服务器不支持浏览器续传请求。",
-    "SERVER_BAD_CONTENT": "媒体服务器返回了无法识别的视频内容。",
-    "SERVER_UNAUTHORIZED": "媒体服务器要求有效的登录授权。",
-    "SERVER_FORBIDDEN": "媒体服务器返回 HTTP 403，当前播放地址或请求上下文不被接受。",
-    "SERVER_CERT_PROBLEM": "媒体服务器的 TLS 证书验证失败。",
-    "SERVER_UNREACHABLE": "媒体服务器不可达。",
-    "SERVER_CONTENT_LENGTH_MISMATCH": "媒体服务器返回的文件长度与声明不一致。",
-    "SERVER_CROSS_ORIGIN_REDIRECT": "媒体服务器跳转到了浏览器禁止的跨站地址。",
-    "USER_CANCELED": "浏览器下载被用户取消。",
-    "USER_SHUTDOWN": "浏览器关闭时下载被中断。",
-    "CRASH": "浏览器下载进程异常退出。",
-    "UNSUPPORTED_MEDIA_FORMAT": "已下载文件的媒体格式不受支持，请回原视频页重新下载。",
-    "BROWSER_DOWNLOAD_HISTORY_MISSING": "浏览器已找不到该下载记录，请回原视频页重新下载。",
+    "FILE_ACCESS_DENIED": "浏览器没有权限写入下载目录，请到「设置 → 数据」检查或更换保存目录。",
+    "FILE_NO_SPACE": "硬盘剩余空间不足，清理磁盘或更换下载目录后重试。",
+    "FILE_NAME_TOO_LONG": "视频标题过长导致文件名超出系统限制，请改用较短的保存目录路径。",
+    "FILE_TOO_LARGE": "视频体积超出浏览器单文件下载上限。",
+    "FILE_VIRUS_INFECTED": "浏览器安全扫描拦截了该文件，请在浏览器下载记录中查看。",
+    "FILE_BLOCKED": "浏览器安全策略阻止了保存，请检查浏览器下载保护设置。",
+    "NETWORK_FAILED": "下载连接中断，请检查网络或代理状态后重试。",
+    "NETWORK_TIMEOUT": "下载超时未完成，请检查网络稳定性后重试（国内平台请确认已关闭 VPN）。",
+    "NETWORK_DISCONNECTED": "网络连接已断开，恢复联网后重试即可。",
+    "NETWORK_SERVER_DOWN": "视频服务器暂时无响应，稍后重试即可。",
+    "NETWORK_INVALID_REQUEST": "下载请求参数异常，请刷新视频页后重新点击下载。",
+    "SERVER_FAILED": "视频服务器中止了下载请求，请稍后重试或刷新视频页后再试。",
+    "SERVER_NO_RANGE": "视频服务器不支持断点续传，请重新发起下载。",
+    "SERVER_BAD_CONTENT": "服务器返回的不是有效视频内容，请确认该页面能正常播放后再试。",
+    "SERVER_UNAUTHORIZED": "平台要求当前浏览器保持登录状态，请先在视频页确认已登录后重试。",
+    "SERVER_FORBIDDEN": "平台拒绝了本次下载地址（HTTP 403），通常因链接过期或代理拦截；请刷新视频页播放 2 秒后重下。",
+    "SERVER_CERT_PROBLEM": "服务器安全证书校验失败，请检查系统时间或代理证书设置。",
+    "SERVER_UNREACHABLE": "暂时连不上视频服务器，请检查网络或代理设置后重试。",
+    "SERVER_CONTENT_LENGTH_MISMATCH": "视频文件传输不完整，请重新下载一次。",
+    "SERVER_CROSS_ORIGIN_REDIRECT": "视频地址发生跨站跳转被浏览器拦截，请刷新视频页后重试。",
+    "USER_CANCELED": "下载已被取消。",
+    "USER_SHUTDOWN": "浏览器关闭导致下载中断，重新打开浏览器后可再次提交。",
+    "CRASH": "浏览器下载进程意外退出，重新提交即可。",
+    "UNSUPPORTED_MEDIA_FORMAT": "已下载的文件格式无法识别，请回原视频页重新下载。",
+    "BROWSER_DOWNLOAD_HISTORY_MISSING": "浏览器下载记录已清空或丢失，请回原视频页重新下载。",
 }
 
 _RETRYABLE_CHROME_DOWNLOAD_ERRORS = frozenset({
@@ -204,6 +204,8 @@ class DownloadCoordinator:
         # 代理隧道探针（先生 2026-11-19）：60s 节流；隧道关闭（含启动时本就
         # 关闭）即统一重下被拦截的任务。
         self._vpn_probe_at = 0.0
+        self._stale_sweep_at = 0.0
+        self._standby = False
         self._submission_lock = threading.RLock()
         self._session_lock = threading.RLock()
         # Browser credentials are deliberately process-memory only. They are
@@ -1066,26 +1068,43 @@ class DownloadCoordinator:
         return retried
 
     def _probe_vpn_state(self) -> None:
-        """每 60s 探一次隧道状态；不在世（含启动时本就不在）即统一重下。
+        """每 60s（休眠收束时 300s）探一次隧道状态；不在世即统一重下。
 
         重复探测是廉价空扫：失败任务只有带 vpn_tunnel 证据才会被收集，
         而「带证据」只在隧道在世时产生——隧道关闭期间的失败不会被重放。"""
         now = time.monotonic()
-        if now - self._vpn_probe_at < 60:
+        interval = 300.0 if self._standby else 60.0
+        if now - self._vpn_probe_at < interval:
             return
         self._vpn_probe_at = now
         if not active_vpn_tunnel():
             self.retry_vpn_blocked_tasks()
+
+    def wake(self) -> None:
+        """Wake the download loop immediately when new work or retry arrives."""
+        self._standby = False
+        self._wake.set()
+
+    def set_standby(self, enabled: bool) -> None:
+        """Toggle low-frequency idle standby without dropping instant wake on submit."""
+        previous = self._standby
+        self._standby = bool(enabled)
+        if previous and not self._standby:
+            self._wake.set()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             # Handoff waits for a paired extension, not for a fixed wall-clock
             # deadline. Browser channels are bounded by attempted candidate hashes;
             # a temporary offline browser/service must not consume those attempts.
-            try:
-                self.sweep_stale_pending()
-            except Exception:
-                log.exception("stale pending sweep failed")
+            now = time.monotonic()
+            sweep_interval = 120.0 if self._standby else 0.0
+            if sweep_interval <= 0.0 or (now - self._stale_sweep_at >= sweep_interval):
+                self._stale_sweep_at = now
+                try:
+                    self.sweep_stale_pending()
+                except Exception:
+                    log.exception("stale pending sweep failed")
             try:
                 self._probe_vpn_state()
             except Exception:
@@ -1093,9 +1112,11 @@ class DownloadCoordinator:
             with self._submission_lock:
                 item = self.store.claim_next()
             if item is None:
-                self._wake.wait(0.8)
+                wait_seconds = 30.0 if self._standby else 1.5
+                self._wake.wait(wait_seconds)
                 self._wake.clear()
                 continue
+            self._standby = False
             # 下载期间机器休眠会让任务无声挂起（用户视角=软件卡死）；
             # 持线程级执行锁直到本任务收敛（含导入与转写入队）。
             with keep_awake(f"download:{item['id']}"):

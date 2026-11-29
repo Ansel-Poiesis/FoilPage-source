@@ -87,6 +87,13 @@ test('external settings merge preserves local edits and excludes runtime account
   assert.deepEqual(plain(patch), {font_scale: 1.2, agent_model: 'new-model'});
 });
 
+test('library stripMarkdown turns formatted markdown into clean plain text', () => {
+  const md = '# 标题\n\n这是**加粗**、*斜体*、`行内代码`和[参考链接](https://example.com)。\n\n> 引用一段\n- 列表一\n- 列表二\n';
+  const out = library.stripMarkdown(md);
+  assert.ok(!out.includes('**') && !out.includes('# ') && !out.includes(']('));
+  assert.ok(out.includes('标题') && out.includes('加粗') && out.includes('参考链接') && out.includes('列表一'));
+});
+
 test('desktop entry loads pure models before their consumers', async () => {
   const html = await readFile(new URL('../app/webview_ui/index.html', import.meta.url), 'utf8');
   assert.ok(html.indexOf('js/ui-contract.js') < html.indexOf('js/api.js'));

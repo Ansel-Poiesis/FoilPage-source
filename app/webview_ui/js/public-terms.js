@@ -72,7 +72,7 @@ window.PublicTerms = (() => {
   }
   function notice(host) {
     const block=document.createElement('aside');block.className='terms-notice';block.id='subscriptionTermsNotice';
-    const text=document.createElement('p');text.textContent='购买与兑换前请阅读条款；内测免扣托管积分，原余额保留。退款及反馈：QQ '+metadata.contact_qq;
+    const text=document.createElement('p');text.textContent='购买与兑换前请阅读条款，卡密兑换保留原有积分余额。退款及反馈：QQ '+metadata.contact_qq;
     block.append(text);links(block);host.append(block);
   }
   return {observe,open,links,consent,accepted,ensureAccepted,notice,version};

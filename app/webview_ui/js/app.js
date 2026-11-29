@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.7";
+window.APP_VERSION = "0.1.8";
 window.BASE_FONT_SIZE = 15;
 
 window.AppState = {
@@ -11,6 +11,7 @@ window.AppState = {
   tasks: [],
   summary: { total: 0, active: 0, terminal: 0, completed: 0, progress: 0, text: "转写进度：空闲" },
   worker: { running: false, label: "Worker 已停止", meta: "" },
+  resources: null,
   currentView: "workbench",
   releaseChannel: 'formal',
   launchContext: {mode:"manual", sequence:0},
@@ -343,18 +344,11 @@ function buildNav() {
 
 function switchView(key, navigation = null) {
   document.body.dataset.keyboardNavigation = 'false';
-  if (!window.AccountAccess.allowed() && !['setup','subscription','settings','faq'].includes(key)) {
-    key = 'setup';
-    window.Setup.showStep('login');
-  }
   if (key === 'guide') { if (window.Onboarding) window.Onboarding.show(); return; }
   const page = PAGES.concat(BOTTOM_PAGES).find((p) => p.key === key);
   if (!page) return;
   if (AppState.currentView === 'library' && key === 'library' && !navigation) { window.Library.refreshLight(); return; }
-  // Account revocation hides the reader immediately. Its existing editor DOM
-  // remains intact and Library.render restores it after successful login.
-  if (!AccountAccess.allowed() && AppState.currentView === 'library' && document.getElementById('discardChanges')) closeModal();
-  if (AccountAccess.allowed() && AppState.currentView === 'library' && window.Library?.canLeave
+  if (AppState.currentView === 'library' && window.Library?.canLeave
       && !window.Library.canLeave(() => switchView(key, navigation))) return;
   if (AppState.currentView === "subscription" && key !== "subscription") window.Subscription.leave();
   if (AppState.currentView === "setup" && key !== "setup") window.Setup.leave();
@@ -383,7 +377,7 @@ function switchView(key, navigation = null) {
 function renderTopActions(viewKey) {
   const host = document.getElementById("viewActions");
   if (!host) return;
-  if (viewKey === "workbench" && window.AccountAccess?.allowed() && window.Workbench?.openQuickAdd) {
+  if (viewKey === "workbench" && window.Workbench?.openQuickAdd) {
     if (!host.querySelector("#quickAddBtn")) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -414,6 +408,7 @@ function renderWindowChrome(state) {
   document.getElementById("windowChrome").hidden = !enabled;
   const max = document.getElementById("windowMaximize");
   const maximized = enabled && AppState.windowChrome.maximized === true;
+  document.body.dataset.windowMaximized = String(maximized);
   max.setAttribute("aria-label", maximized ? "还原窗口" : "最大化");
   max.title = maximized ? "还原窗口" : "最大化";
   max.setAttribute("aria-pressed", String(maximized));
@@ -468,6 +463,25 @@ function bindTopbar() {
       }
     };
   });
+  document.querySelectorAll('.window-resize-handle').forEach(handle => {
+    handle.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !AppState.windowChrome?.enabled || AppState.windowChrome?.maximized === true) return;
+      if (document.querySelector('.app')?.inert) return;
+      const edge = handle.dataset.resizeEdge;
+      if (!edge) return;
+      event.preventDefault();
+      event.stopPropagation();
+      AppApi.windowStartResize(edge).catch(() => {});
+    });
+  });
+  let chromeSyncTimer = null;
+  window.addEventListener('resize', () => {
+    if (!AppState.windowChrome?.enabled) return;
+    clearTimeout(chromeSyncTimer);
+    chromeSyncTimer = setTimeout(() => {
+      AppApi.windowChrome().then(state => { if (state) renderWindowChrome(state); }).catch(() => {});
+    }, 180);
+  });
   document.getElementById('toast').onclick = () => { document.getElementById('toast').hidden = true; };
   new MutationObserver(syncWindowDragRegion).observe(document.querySelector(".app"), {attributes:true, attributeFilter:["inert"]});
   syncWindowDragRegion();
@@ -488,11 +502,13 @@ window.__onState = (payload) => {
   if (payload.window_chrome) renderWindowChrome(payload.window_chrome);
   if (payload.summary) AppState.summary = payload.summary;
   if (payload.worker) AppState.worker = payload.worker;
+  if (payload.resources) AppState.resources = payload.resources;
   if (AppState.currentView === "workbench") window.Workbench.render();
   else if (AppState.currentView === "videos") window.Videos.refreshLight();
   else if (AppState.currentView === "library") window.Library.refreshLight();
   else if (AppState.currentView === "setup") window.Setup?.syncState?.();
   else if (AppState.currentView === "subscription") window.Subscription?.syncState?.();
+  else if (AppState.currentView === "settings") window.Settings?.syncRuntimeState?.();
 };
 
 /* pywebview 注入 api 可能在 DOMContentLoaded 之后才完成：先轮询等待，
@@ -533,6 +549,7 @@ async function init() {
       AppState.tasks = boot.tasks || [];
       AppState.summary = boot.summary || AppState.summary;
       AppState.worker = boot.worker || AppState.worker;
+      AppState.resources = boot.resources || AppState.resources;
       renderWindowChrome(boot.window_chrome);
     }
   } catch (e) {
@@ -564,8 +581,53 @@ async function init() {
 }
 
 function initialView() {
-  if (!AccountAccess.allowed()) return 'setup';
   return AppState.settings?.setup_completed === true || AppState.launchContext.mode === 'background' ? 'workbench' : 'setup';
 }
+
+window.showShortcutsModal = function showShortcutsModal() {
+  if (document.getElementById('modalRoot')?.firstElementChild) return;
+  const rows = [
+    ['Ctrl + K', '跳转到文本库并聚焦搜索框'],
+    ['Alt + 1 / 2 / 3', '快速切换 任务 / 视频 / 文本库'],
+    ['Alt + 4 / 5', '快速切换 浏览器连接 / 链接下载'],
+    ['Shift + F10', '打开当前卡片或文稿的右键菜单'],
+    ['Esc', '关闭弹窗、播放器或右键菜单'],
+    ['?', '打开或查看快捷键速查表'],
+  ];
+  const body = '<div class="shortcut-list">' + rows.map(([k, d]) =>
+    `<div class="shortcut-row"><kbd>${k}</kbd><span>${d}</span></div>`
+  ).join('') + '</div>';
+  const mask = openModal('键盘快捷键', body, '<button class="btn primary" id="shortcutsCloseBtn" type="button">知道了</button>');
+  mask.querySelector('#shortcutsCloseBtn').onclick = closeModal;
+};
+
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || !window.__appReady) return;
+  const target = event.target;
+  const inEditable = target && (
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+    || target.isContentEditable
+  );
+  const modalOpen = Boolean(document.getElementById('modalRoot')?.firstElementChild || document.querySelector('[aria-modal="true"]'));
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+    if (modalOpen) return;
+    event.preventDefault();
+    switchView('library');
+    requestAnimationFrame(() => document.getElementById('libSearch')?.focus());
+    return;
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !modalOpen && !inEditable) {
+    const map = { '1': 'workbench', '2': 'videos', '3': 'library', '4': 'browser', '5': 'links' };
+    if (map[event.key]) {
+      event.preventDefault();
+      switchView(map[event.key]);
+      return;
+    }
+  }
+  if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey && !inEditable && !modalOpen) {
+    event.preventDefault();
+    window.showShortcutsModal();
+  }
+});
 
 document.addEventListener("DOMContentLoaded", init);

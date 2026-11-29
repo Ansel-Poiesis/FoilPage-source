@@ -119,25 +119,22 @@ class Worker:
 
     def _account_ready(self) -> bool:
         _require_restore_ready(self.store.db_path, self.settings_store)
-        from engine.account_access import verified_account_access
-        try:
-            if self.settings_store:
-                settings = self.settings_store.load()
-                base_dir = self.settings_store.base_dir
-            else:
-                settings = self.agent_settings
-                database = str(self.store.db_path)
-                base_dir = Path(database).resolve().parent if database != ":memory:" and not database.startswith("file:") else None
-            # TASK-8.29（先生 2026-10-27）：解锁门槛整体下线，登录即开工。
-            ready = verified_account_access(settings, base_dir)["allowed"]
-            reason = "等待登录：任务已保留，登录后继续"
-        except (OSError, TypeError, ValueError, SettingsError):
-            ready = False
-            reason = "等待账户验证：任务已保留"
-        if self.account_waiting != (not ready):
-            self.account_waiting = not ready
-            print(f"[worker] {reason}" if not ready else "[worker] 账户已登录，继续队列", flush=True)
-        return ready
+        if self.settings_store is not None and self.settings_store.path.exists():
+            try:
+                raw = json.loads(self.settings_store.path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("settings document must be a JSON object")
+            except (OSError, ValueError):
+                if not self.account_waiting:
+                    self.account_waiting = True
+                    print("[worker] 设置文件不可读，已暂停领取队列（不改写原设置与任务）", flush=True)
+                return False
+        # 2026-11-29：本地 Whisper 语音转写与 BYOK 整理向游客模式开放，不再因未登录阻塞队列；
+        # 云端托管 AI 阶段仍由 AgentStage 在服务端核验登录会话与积分，未登录时自动保留本地原稿。
+        if self.account_waiting:
+            self.account_waiting = False
+            print("[worker] 队列已就绪（支持游客本地转写）", flush=True)
+        return True
 
     def _run_job(self, job: Job) -> None:
         _require_restore_ready(self.store.db_path, self.settings_store)

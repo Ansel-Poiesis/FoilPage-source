@@ -203,6 +203,11 @@ class SettingsStore:
             "worker_stop_timeout": 8,
             "worker_auto_start": True,
             "worker_auto_restart": True,
+            # 2026-11-29：本地服务与资源占用收束——无活跃任务达到设定分钟数后，
+            # 自动休眠 Worker 释放内存/显存、关闭预览服务、放缓轮询并回收内存；
+            # idle_curb_mode="deep" 时一并暂停本地 API 服务。0 表示关闭自动收束。
+            "idle_curb_minutes": 15,
+            "idle_curb_mode": "standard",
             "launch_at_startup": False,
             "ci_runner_wakeup": False,
             "close_to_tray": True,
@@ -443,6 +448,11 @@ class SettingsStore:
         stop_timeout = settings.get("worker_stop_timeout")
         if not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or not 1 <= stop_timeout <= 60:
             raise SettingsValidationError("worker_stop_timeout 必须是 1–60 的整数秒")
+        curb_minutes = settings.get("idle_curb_minutes")
+        if not isinstance(curb_minutes, int) or isinstance(curb_minutes, bool) or not 0 <= curb_minutes <= 1440:
+            raise SettingsValidationError("idle_curb_minutes 必须是 0–1440 的整数分钟")
+        if settings.get("idle_curb_mode") not in ("standard", "deep"):
+            raise SettingsValidationError("idle_curb_mode 必须是 standard 或 deep")
         # 悬挂任务判失败时限（先生 2026-10-25：默认两小时交给用户设置；
         # 页面采集窗口约两小时，超龄地址必然失效，早判早重试）。
         pending_timeout = settings.get("download_pending_timeout_minutes")

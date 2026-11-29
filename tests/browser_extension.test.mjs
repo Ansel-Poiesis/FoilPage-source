@@ -2439,9 +2439,9 @@ test("submission failure notices always carry actionable guidance", async () => 
   const notice = globalThis.__shengjianBackgroundInternals.submissionFailureNotice;
   const cases = [
     [{ code: "douyin_verification_required" }, "完成验证"],
-    [{ code: "local_api_unavailable" }, "FoilPage 桌面端未连接"],
+    [{ code: "local_api_unavailable" }, "打开电脑上的 FoilPage 应用"],
     [{ code: "whatever", message: "平台校验拦截" }, "FoilPage 任务页"],
-    [{}, "FoilPage 桌面端正在运行"],
+    [{}, "FoilPage 正在运行"],
   ];
   for (const [error, expected] of cases) {
     const text = notice(error);
@@ -2976,4 +2976,153 @@ test("capture candidates order by freshness with stale signatures demoted", asyn
   assert.ok(ages[0] <= 2000 && ages[2] > 10 * 60 * 1000);
   // 无 MAIN 世界（无 nonce）时刷新立即降级，不阻塞提交链路。
   assert.equal((await api.requestCaptureRefresh(target, 50)).ok, false);
+});
+
+test("bilibili playlists (/list/ and /medialist/play/) resolve single-video canonical URL and fallback mount", async () => {
+  const source = await readFile(new URL("../browser-extension/content-bili.js", import.meta.url), "utf8");
+  const popupSource = await readFile(new URL("../browser-extension/popup.js", import.meta.url), "utf8");
+  assert.match(popupSource, /bilibili\\\.com\\\/\(video\|bangumi\\\/play\|list\|medialist\\\/play\)\\\//);
+  assert.match(popupSource, /url:\s*submitUrl/);
+
+  const bodyChildren = [];
+  let domMatches = {};
+  const makeNode = (tag = "div") => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      style: { removeProperty() {}, setProperty() {} },
+      children: [],
+      parentElement: null,
+      append(...items) {
+        for (const item of items) {
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      prepend(...items) { this.append(...items); },
+      addEventListener() {},
+      setAttribute() {},
+      querySelector(sel) {
+        if (sel.includes("download")) return this.children.find(c => c.dataset?.shengjianAction === "download") || null;
+        if (sel.includes("transcribe")) return this.children.find(c => c.dataset?.shengjianAction === "transcribe") || null;
+        return null;
+      },
+    };
+    return node;
+  };
+  const body = makeNode("body");
+  body.append = (...items) => {
+    for (const item of items) {
+      item.parentElement = body;
+      bodyChildren.push(item);
+    }
+  };
+  const sandbox = {
+    URL, URLSearchParams, console: createFixtureConsole(),
+    setTimeout, clearTimeout,
+    setInterval: () => 0,
+    MutationObserver: class { observe() {} },
+    navigator: { userAgent: "node-test" },
+    location: {
+      pathname: "/list/ml123456",
+      search: "?bvid=BV1wbnJ6mE5j&oid=999",
+      origin: "https://www.bilibili.com",
+      href: "https://www.bilibili.com/list/ml123456?bvid=BV1wbnJ6mE5j&oid=999",
+    },
+    chrome: { runtime: { onMessage: { addListener() {} }, sendMessage() {} } },
+    document: {
+      title: "收藏夹播放列表_哔哩哔哩_bilibili",
+      documentElement: { querySelector: () => null, querySelectorAll: () => [] },
+      body,
+      querySelectorAll: () => [],
+      querySelector: (sel) => {
+        if (sel === ".shengjian-bili-host") return bodyChildren.find(n => String(n.className).includes("shengjian-bili-host")) || null;
+        return domMatches[sel] || null;
+      },
+      createElement: (tag) => makeNode(tag),
+      addEventListener() {},
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox;
+  sandbox.window.addEventListener = () => {};
+  vm.createContext(sandbox);
+  vm.runInContext(contractSource, sandbox, { filename: "ui-contract.js" });
+  vm.runInContext(source, sandbox, { filename: "content-bili.js" });
+  const internals = sandbox.__shengjianBiliInternals;
+
+  // 1) /list/ml... 带 ?bvid= 参数：识别单集 BV 号并规范化为 /video/BV...
+  assert.equal(internals.videoIdFromLocation(), "BV1wbnJ6mE5j");
+  assert.equal(internals.canonicalUrl("BV1wbnJ6mE5j"), "https://www.bilibili.com/video/BV1wbnJ6mE5j");
+  // 播放器未挂载时降级为页面级浮动入口而非不注入按钮。
+  assert.equal(internals.ensureControls(), true);
+  assert.equal(bodyChildren.length, 1);
+  assert.match(bodyChildren[0].className, /fallback-floating/);
+
+  // 2) /list/watchlater 仅带 ?oid= 参数：回退 av 号并规范化为 /video/av...
+  sandbox.location.pathname = "/list/watchlater";
+  sandbox.location.search = "?oid=170001";
+  assert.equal(internals.videoIdFromLocation(), "av170001");
+  assert.equal(internals.canonicalUrl("av170001"), "https://www.bilibili.com/video/av170001");
+
+  // 3) /medialist/play/ml123 URL 尚未带参数时，从 DOM 激活播单项和标题节点提取。
+  sandbox.location.pathname = "/medialist/play/ml123";
+  sandbox.location.search = "";
+  domMatches = {
+    ".action-list-item.action-list-item-active": {
+      getAttribute: (name) => (name === "data-key" ? "BV1xx411c7mD" : ""),
+    },
+    "h1.video-title, .video-info-title-inner, .video-title, .playlist-video-title": {
+      textContent: "  收藏夹当前单集标题  ",
+    },
+  };
+  assert.equal(internals.videoIdFromLocation(), "BV1xx411c7mD");
+  assert.equal(internals.pageTitle(), "收藏夹当前单集标题");
+});
+
+test("douyin VOD keeps controls despite live-author avatar/shop link and cools down rejected containers", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  // 信息流页：常规点播视频（有 videoId + 有限时长）即使作者正在直播或带货，不得误藏按钮。
+  sandbox.location = { hostname: "www.douyin.com", pathname: "/", search: "" };
+  sandbox.window.location = sandbox.location;
+  const vodWithLiveAuthorRoot = {
+    querySelector: (selector) => {
+      if (selector === "video") return { duration: 48.2 };
+      if (selector === 'a[href*="live.douyin.com"]' || selector === 'a[href*="ec.douyin.com"]') return {};
+      return null;
+    },
+    querySelectorAll: () => [{ childElementCount: 0, textContent: "直播中" }],
+  };
+  assert.equal(internals.shouldHideControls({ videoId: "7673838983419530149", root: vodWithLiveAuthorRoot }), false);
+
+  // 带明确「广告」角标的卡片仍隐藏。
+  const adRoot = {
+    querySelector: (selector) => (selector === "video" ? { duration: 15.0 } : null),
+    querySelectorAll: () => [{ childElementCount: 0, textContent: "广告" }],
+  };
+  assert.equal(internals.shouldHideControls({ videoId: "7673838983419530149", root: adRoot }), true);
+
+  // 真正的直播流（duration 为 Infinity）带直播信号仍隐藏。
+  const liveStreamRoot = {
+    querySelector: (selector) => {
+      if (selector === "video") return { duration: Infinity };
+      if (selector === 'a[href*="live.douyin.com"]') return {};
+      return null;
+    },
+    querySelectorAll: () => [{ childElementCount: 0, textContent: "直播中" }],
+  };
+  assert.equal(internals.shouldHideControls({ videoId: "7673838983419530149", root: liveStreamRoot }), true);
+
+  // 容器判不可见只进入短冷却，切换 videoId 立即解禁，不再整页永久黑名单。
+  const grid = { id: "xg-right-grid" };
+  internals.rejectContainer(grid, "1111111111", 4000);
+  assert.equal(internals.isContainerRejected(grid, "1111111111"), true);
+  assert.equal(internals.isContainerRejected(grid, "2222222222"), false);
 });

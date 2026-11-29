@@ -43,6 +43,52 @@ function Assert-ReleaseTarget {
     }
 }
 
+$script:CodeSignNoticeShown = $false
+function Invoke-OptionalCodeSign {
+    param([string[]]$Paths)
+    $signCmd = [string]$env:FOILPAGE_SIGN_COMMAND
+    $signPfx = [string]$env:FOILPAGE_SIGN_PFX
+    if (-not $signCmd -and -not $signPfx) {
+        if (-not $script:CodeSignNoticeShown) {
+            Write-Output 'Authenticode signing skipped (configure FOILPAGE_SIGN_COMMAND or FOILPAGE_SIGN_PFX to sign release binaries).'
+            $script:CodeSignNoticeShown = $true
+        }
+        return
+    }
+    $timestampUrl = if ($env:FOILPAGE_SIGN_TIMESTAMP_URL) { $env:FOILPAGE_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+    foreach ($filePath in $Paths) {
+        if (-not $filePath -or -not (Test-Path -LiteralPath $filePath)) { continue }
+        if ($signCmd) {
+            $rendered = $signCmd.Replace('{file}', '"' + $filePath + '"')
+            Write-Output "Signing (custom): $filePath"
+            & pwsh -NoProfile -Command $rendered 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Custom code signing failed for: $filePath" }
+        } else {
+            $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+            if (-not $signtool) {
+                $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+                if (Test-Path -LiteralPath $sdkRoot) {
+                    $signtool = Get-ChildItem -LiteralPath $sdkRoot -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+                        Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+                        Sort-Object FullName -Descending |
+                        Select-Object -First 1 -ExpandProperty FullName
+                }
+            }
+            if (-not $signtool) { throw 'signtool.exe not found (install Windows SDK Signing Tools or use FOILPAGE_SIGN_COMMAND).' }
+            Write-Output "Signing (PFX): $filePath"
+            $signArgs = @('sign', '/fd', 'SHA256', '/tr', $timestampUrl, '/td', 'SHA256', '/f', $signPfx)
+            if ($env:FOILPAGE_SIGN_PASSWORD) { $signArgs += @('/p', $env:FOILPAGE_SIGN_PASSWORD) }
+            $signArgs += @('/d', 'FoilPage', '/du', 'https://foilpage.keeppoiesis.com', $filePath)
+            & $signtool @signArgs 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for: $filePath" }
+        }
+        $sig = Get-AuthenticodeSignature -LiteralPath $filePath
+        if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed ($($sig.Status)) for: $filePath"
+        }
+    }
+}
+
 if (-not (Test-Path -LiteralPath $python)) {
     throw "Project virtual environment is missing: $python"
 }
@@ -225,6 +271,8 @@ try {
     $desktopExe = Join-Path $desktopDist 'FoilPage-Desktop.exe'
     $workerExe = Join-Path $workerBundle 'FoilPage-Worker.exe'
     $agentExe = Join-Path $agentBundle 'FoilPage-Agent.exe'
+    $legacyAgentExe = Join-Path $agentBundle 'ShengJian-Agent.exe'
+    Invoke-OptionalCodeSign -Paths @($desktopExe, $workerExe, $agentExe, $legacyAgentExe)
     & $agentExe mcp-config --format json | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Packaged Agent control configuration smoke failed' }
     $extensionManifest = Join-Path $extensionBundle 'manifest.json'
@@ -297,9 +345,11 @@ try {
         $iscc = $isccCandidates | Select-Object -First 1
         if (-not $iscc) { throw 'Inno Setup 6 ISCC.exe was not found' }
         Write-Output "ISCC: $iscc"
-        Assert-ReleaseTarget -Target (Join-Path $projectRoot "dist_installer\FoilPage-Setup-$appVersion.exe") -Boundary (Join-Path $projectRoot 'dist_installer')
+        $installerExe = Join-Path $projectRoot "dist_installer\FoilPage-Setup-$appVersion.exe"
+        Assert-ReleaseTarget -Target $installerExe -Boundary (Join-Path $projectRoot 'dist_installer')
         & $iscc build\installer.iss 2>&1
         if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+        Invoke-OptionalCodeSign -Paths @($installerExe)
     }
     $finalHead = & git -C $projectRoot rev-parse HEAD
     $finalTree = & git -C $projectRoot rev-parse 'HEAD^{tree}'

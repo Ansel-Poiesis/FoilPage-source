@@ -30,6 +30,10 @@ class PostprocessBridgeMixin:
             "running": False, "task_id": "", "status": "", "error": "", "lang": "",
         }
         self._translation_failures: dict[str, str] = {}
+        self._distill: dict = self._postprocess.latest("distill") or {
+            "running": False, "task_id": "", "status": "", "error": "", "mode": "", "target_chars": 0,
+        }
+        self._distill_failures: dict[str, str] = {}
 
     def _recover_postprocess(self) -> None:
         # Publishing the manifest can finish just before the desktop exits.
@@ -41,6 +45,14 @@ class PostprocessBridgeMixin:
                             for key in ("translation_path", "translation_segments_path"))):
                 self._postprocess.update(pending["run_id"], running=False, status="done", error="",
                                          code="", retryable=False, lang=manifest.get("translation_lang", ""))
+        for pending in self._postprocess.unfinished("distill"):
+            manifest = self.controller.queue.get_manifest(pending["subject"])
+            if (isinstance(manifest, dict) and manifest.get("distill_run_id") == pending["run_id"]
+                    and Path(str(manifest.get("distill_path") or "")).is_file()):
+                self._postprocess.update(
+                    pending["run_id"], running=False, status="done", error="",
+                    code="", retryable=False, mode=str(manifest.get("distill_mode") or ""),
+                )
         if self._restore_entry_error() is None:
             self._postprocess.interrupt_running()
 
@@ -51,7 +63,11 @@ class PostprocessBridgeMixin:
                 return
             self._postprocess_stop.set()
             threads = list(self._postprocess_threads)
-            accepted = bool(self._translation.get("running") or self._batch_agent.get("running"))
+            accepted = bool(
+                self._translation.get("running")
+                or self._batch_agent.get("running")
+                or self._distill.get("running")
+            )
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=2)
@@ -88,8 +104,10 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled"):
                 return {"ok": False, "error": "请先在设置 - 整理与转译中启用 Agent 转译"}
             if settings.get("agent_billing_mode") == "hosted":
+                if self._work_entry_error() is not None:
+                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
                 if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "请先检查托管模型服务与账户积分"}
+                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 整理与转译中配置 API Key"}
             if self._translation.get("running"):
@@ -211,6 +229,193 @@ class PostprocessBridgeMixin:
                     error=message, retryable=True, lang="")
 
 
+    @staticmethod
+    def _distill_exists(manifest: dict) -> bool:
+        artifact = manifest.get("distill_path")
+        return manifest.get("distill_status") == "done" and bool(
+            artifact and Path(artifact).expanduser().is_file()
+        )
+
+    def _record_distill(self, run_id: str, **changes) -> dict:
+        value = self._postprocess.update(run_id, **changes)
+        if self._distill.get("run_id") == run_id:
+            self._distill = value
+        return value
+
+    def distill_text(
+        self,
+        task_id: str,
+        mode: str = "essence",
+        target_chars: int = 0,
+        profile: str = "",
+        instruction: str = "",
+    ) -> dict:
+        """Secondary AI distillation (essence extraction or target-length rewrite).
+
+        Runs directly on saved transcript/article text without needing the
+        original video file, storing output in an independent tab without
+        overwriting the main edited draft.
+        """
+        from app.distill_service import MAX_TARGET_CHARS, MIN_TARGET_CHARS, VALID_DISTILL_MODES
+
+        with self._lock:
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再执行"}
+            bare = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else task_id
+            if not isinstance(bare, str) or not bare:
+                return {"ok": False, "error": "任务不存在"}
+            if mode not in VALID_DISTILL_MODES:
+                return {"ok": False, "error": "提炼/改写模式无效"}
+            resolved_chars = 0
+            if mode == "rewrite_length":
+                try:
+                    resolved_chars = int(target_chars)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "目标字数必须是整数"}
+                if resolved_chars < MIN_TARGET_CHARS or resolved_chars > MAX_TARGET_CHARS:
+                    return {"ok": False, "error": f"目标字数需在 {MIN_TARGET_CHARS}–{MAX_TARGET_CHARS} 字之间"}
+            clean_profile = str(profile or "").strip()
+            valid_profiles = {"", "auto", "emotional_copy", "consulting", "knowledge"}
+            if clean_profile and clean_profile not in valid_profiles and not clean_profile.startswith("custom:"):
+                return {"ok": False, "error": "写作风格无效"}
+            clean_instruction = str(instruction or "").strip()[:300]
+            job = self.controller.queue.get_job(bare)
+            if job is None or job.get("status") != "done":
+                return {"ok": False, "error": "只有已完成的文稿才能提炼或改写"}
+            manifest = self.controller.queue.get_manifest(bare)
+            if not manifest or not (manifest.get("raw_path") or manifest.get("segments_path") or manifest.get("final_path")):
+                return {"ok": False, "error": "未找到可用的文稿文本"}
+            settings = self.controller.settings
+            if not settings.get("agent_enabled"):
+                return {"ok": False, "error": "请先在设置 - 文本整理中启用 AI 整理"}
+            if settings.get("agent_billing_mode") == "hosted":
+                if self._work_entry_error() is not None:
+                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
+                if not self.get_subscription_status().get("hosted_agent_ready"):
+                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
+            elif not str(settings.get("agent_api_key") or "").strip():
+                return {"ok": False, "error": "请先在设置 - 文本整理中配置 API Key"}
+            if self._distill.get("running"):
+                return {"ok": False, "error": "已有 AI 提炼/改写正在进行，请稍候"}
+            if self._batch_agent.get("running") and f"job:{bare}" in self._batch_agent.get("task_ids", []):
+                return {"ok": False, "error": "该文稿正在批量整理，请结束后再操作"}
+            self._distill_failures.pop(bare, None)
+            self._distill = self._postprocess.start("distill", bare, {
+                "task_id": bare, "mode": mode, "target_chars": resolved_chars,
+                "profile": clean_profile, "error": "",
+            })
+            run_id = self._distill["run_id"]
+        thread = threading.Thread(
+            target=self._distill_worker,
+            args=(bare, mode, resolved_chars, clean_profile, clean_instruction, run_id),
+            daemon=True,
+            name=f"distill-{bare}",
+        )
+        with self._lock:
+            if self._postprocess_stop.is_set():
+                self._postprocess.interrupt_running()
+                return {"ok": False, "error": "应用正在退出，请重新打开后再执行"}
+            thread.start()
+            self._postprocess_threads.append(thread)
+        return {"ok": True, "started": True, "run_id": run_id}
+
+    def get_distill_status(self, task_id: str) -> dict:
+        bare = task_id.removeprefix("job:") if isinstance(task_id, str) else ""
+        with self._lock:
+            manifest = self.controller.queue.get_manifest(bare) if bare else None
+            previous_failure = self._distill_failures.get(bare)
+            if bare and self._distill.get("task_id") == bare:
+                state = dict(self._distill)
+            else:
+                state = self._postprocess.latest("distill", bare) or {
+                    "running": False, "task_id": bare, "status": "failed" if previous_failure else "",
+                    "error": previous_failure or "", "mode": "", "target_chars": 0,
+                }
+        if manifest and manifest.get("distill_status") == "done":
+            raw_chars = str(manifest.get("distill_target_chars") or "")
+            state.update({
+                "mode": str(manifest.get("distill_mode") or state.get("mode") or ""),
+                "target_chars": int(raw_chars) if raw_chars.isdigit() else 0,
+                "has_distill": self._distill_exists(manifest),
+            })
+            if not state["status"]:
+                state["status"] = "done"
+        return state
+
+    def _distill_worker(
+        self,
+        job_id: str,
+        mode: str,
+        target_chars: int,
+        profile: str,
+        instruction: str,
+        run_id: str = "",
+    ) -> None:
+        from app.distill_service import discard_distill, distill_article, settle_agent_stages
+
+        settlements: list = []
+        settings = dict(self.controller.settings)
+        with self._lock:
+            if not run_id:
+                self._distill = self._postprocess.start("distill", job_id, {
+                    "task_id": job_id, "mode": mode, "target_chars": target_chars,
+                    "profile": profile, "error": "",
+                })
+                run_id = self._distill["run_id"]
+        settings["_agent_operation_id"] = f"distill:{run_id}"
+        settings["_distill_run_id"] = run_id
+        settings["_cancel_check"] = self._postprocess_stop.is_set
+        settings["_distill_checkpoint"] = lambda **values: self._postprocess.update(run_id, **values)
+        settings["_agent_stage_settlements"] = settlements
+        if settings.get("agent_billing_mode") == "hosted":
+            from engine.device import device_id
+            settings["_agent_device_id"] = device_id(str(self.settings_store.base_dir))
+        updated = None
+        published = False
+        try:
+            with self._lock:
+                manifest = self.controller.queue.get_manifest(job_id)
+            if not manifest:
+                raise RuntimeError("任务不存在")
+            updated = distill_article(
+                manifest, settings,
+                mode=mode, target_chars=target_chars, profile=profile, instruction=instruction,
+            )
+            with self._lock, self.controller.media_action_lock:
+                if self._postprocess_stop.is_set():
+                    raise RuntimeError("应用退出中，AI 提炼/改写已中断，可重新执行")
+                if self._restore_entry_error() is not None:
+                    raise RuntimeError("备份恢复尚未完成")
+                self.controller.queue.replace_manifest(updated)
+                published = True
+                self._record_distill(
+                    run_id, running=False, status="done", error="", code="",
+                    retryable=False, mode=mode, target_chars=target_chars,
+                )
+            settle_agent_stages(settlements, success=True)
+            discard_distill(manifest)
+            with self._lock:
+                self._distill_failures.pop(job_id, None)
+                self._record_distill(
+                    run_id, running=False, status="done", error="", code="",
+                    retryable=False, mode=mode, target_chars=target_chars,
+                )
+        except Exception as exc:
+            if updated is not None and not published:
+                discard_distill(updated)
+            if settlements:
+                settle_agent_stages(settlements, success=False)
+            message = str(getattr(exc, "message", "") or exc)[:300] or "AI 提炼/改写失败"
+            with self._lock:
+                self._distill_failures[job_id] = message
+                self._record_distill(
+                    run_id, running=False, status="failed",
+                    error=message, retryable=True, mode=mode, target_chars=target_chars,
+                )
+
+
     def batch_agent_translate(self, task_ids: list[str], editing_level: str = "", profile: str = "") -> dict:
         """对选中的已完成任务批量生成文章；可指定整理力度/画像重跑（先生
         2026-11-02：文本库中可重新选择模式再转写）。空串表示沿用当前设置。"""
@@ -237,8 +442,10 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled"):
                 return {"ok": False, "error": "请先在设置 - 整理与转译中启用 Agent 转译"}
             if settings.get("agent_billing_mode") == "hosted":
+                if self._work_entry_error() is not None:
+                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
                 if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "请先检查托管模型服务与账户积分"}
+                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 整理与转译中配置 API Key"}
             if not jobs:

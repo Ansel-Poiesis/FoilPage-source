@@ -59,7 +59,7 @@ window.FAQ_GROUPS = [
       },
       {
         q: "正文能直接复制吗？怎么导出？",
-        a: "可以在阅读区直接拖选文字按 Ctrl+C，或点阅读栏右上角的「复制」一键复制当前版本（支持在「原始转写」「整理稿」「译文」之间切换，也支持点「编辑」原地修改）。点击阅读栏右上角「⋯」（更多操作）或右键左侧文稿列表项，即可播放源视频、定位文稿或视频文件、定位关联任务、发起翻译，以及导出 SRT / VTT 字幕文件。",
+        a: "可以在阅读区直接拖选文字按 Ctrl+C，或点阅读栏右上角的「复制」一键复制当前版本（支持在「原始转写」「整理稿」「精简稿」「译文」之间切换，也支持点「AI 提炼/改写」提取精华或按指定字数重写，以及点「编辑」原地修改）。点击阅读栏右上角「⋯」（更多操作）或右键左侧文稿列表项，即可播放源视频、定位文稿或视频文件、定位关联任务、发起翻译，以及导出 SRT / VTT 字幕文件。",
       },
     ],
   },
@@ -91,8 +91,8 @@ window.FAQ_GROUPS = [
         a: "已购且在有效期内的未消耗积分，可按原订单未消耗比例申请退款；已实际消耗部分原则上不退，但不限制任何法定消费者权利。退款由人工核单处理，请携带订单号联系客服 QQ 2029774968，暂不提供全自动自助退款。",
       },
       {
-        q: "内测卡是什么权益？",
-        a: "内测卡是面向受邀用户的兑换凭证，在「订阅」页输入卡密即可兑换（每个账号限兑一次）。生效后余额显示为「∞」，表示云端托管正文整理与标题优化免扣 FoilPage 积分，账号原有的数值积分会完整保留。内测卡不覆盖自带密钥的第三方 API 费用，仍受并发与风控配额保护，且可能到期或被撤销。",
+        q: "卡密兑换是什么权益？",
+        a: "在「订阅」页输入有效卡密即可兑换对应云端权益（每个账号限兑一次）。生效后余额显示为「∞」，表示云端托管正文整理与标题优化免扣 FoilPage 积分，账号原有的数值积分会完整保留。卡密权益不覆盖自带密钥的第三方 API 费用，仍受并发与风控配额保护。",
       },
       {
         q: "转写并发数是多少？",
@@ -134,7 +134,7 @@ window.FAQ_GROUPS = [
       },
       {
         q: "为什么找不到浏览器扩展的 .crx 安装文件？",
-        a: "Chrome 和 Edge 默认会禁用非应用商店来源的 .crx 扩展，因此 FoilPage 采用固定解压目录安装：打开左侧「工具 → 浏览器」点击「打开扩展目录」，在浏览器扩展管理页开启「开发者模式」，点击「加载已解压的扩展」选中该目录即可。后续升级桌面端会自动刷新同一目录内的扩展文件，刷新已打开的视频页即可生效，无需重新安装。",
+        a: "Chrome 和 Edge 默认会禁用非应用商店来源的 .crx 扩展，因此 FoilPage 采用本地固定解压目录安装：打开左侧「工具 → 浏览器」，在浏览器扩展管理页开启「开发者模式」后，直接将打开的 browser-extension 文件夹拖进扩展管理页（或点击「加载已解压的扩展」并粘贴路径）即可。后续升级桌面端会自动刷新同一目录内的扩展文件，刷新已打开的视频页即可生效。",
       },
     ],
   },
@@ -152,17 +152,6 @@ window.FaqPage = (() => {
     const pane = document.createElement("div");
     pane.className = "settings-pane";
     const groups = Array.isArray(window.FAQ_GROUPS) ? window.FAQ_GROUPS : [];
-    const total = groups.reduce((sum, g) => sum + (g.items ? g.items.length : 0), 0);
-    const head = document.createElement("div");
-    head.className = "set-group";
-    const headTitle = document.createElement("h3");
-    headTitle.textContent = "常见问题";
-    head.appendChild(headTitle);
-    const headHint = document.createElement("div");
-    headHint.className = "hint";
-    headHint.textContent = total + " 条，点开问题查看最新处理办法；未覆盖的问题请联系 QQ 2029774968 或邮箱 aachuan@foxmail.com（建议在 设置 → 数据 导出诊断包一并提供）";
-    head.appendChild(headHint);
-    pane.appendChild(head);
     groups.forEach((g) => {
       const wrap = document.createElement("div");
       wrap.className = "set-group";
@@ -188,6 +177,34 @@ window.FaqPage = (() => {
       empty.textContent = "常见问题暂不可用";
       pane.appendChild(empty);
     }
+    const contact = document.createElement("div");
+    contact.className = "set-group faq-contact";
+    contact.id = "faqContactGroup";
+    const contactTitle = document.createElement("h3");
+    contactTitle.textContent = "联系与支持";
+    const contactNote = document.createElement("p");
+    contactNote.className = "faq-contact-note";
+    contactNote.textContent = "仍有未覆盖的问题？欢迎联系 QQ 2029774968 或邮箱 aachuan@foxmail.com（建议在「设置 → 数据」导出诊断包一并提供）。";
+    const contactActions = document.createElement("div");
+    contactActions.className = "faq-contact-actions";
+    const copyQq = document.createElement("button");
+    copyQq.type = "button";
+    copyQq.className = "btn ghost small";
+    copyQq.textContent = "复制 QQ";
+    copyQq.onclick = () => copyText("2029774968", "已复制 QQ 2029774968");
+    const copyMail = document.createElement("button");
+    copyMail.type = "button";
+    copyMail.className = "btn ghost small";
+    copyMail.textContent = "复制邮箱";
+    copyMail.onclick = () => copyText("aachuan@foxmail.com", "已复制邮箱 aachuan@foxmail.com");
+    const gotoDiag = document.createElement("button");
+    gotoDiag.type = "button";
+    gotoDiag.className = "btn ghost small";
+    gotoDiag.textContent = "导出诊断包";
+    gotoDiag.onclick = () => { switchView("settings"); window.Settings?.show?.("data"); };
+    contactActions.append(copyQq, copyMail, gotoDiag);
+    contact.append(contactTitle, contactNote, contactActions);
+    pane.appendChild(contact);
     layout.appendChild(pane);
     host.appendChild(layout);
   }

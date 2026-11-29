@@ -1711,3 +1711,58 @@ def test_both_channels_blocked_requires_evidence_from_both_channels() -> None:
         "channel": "chrome.downloads", "browser_error": "SERVER_FORBIDDEN",
     }}
     assert _both_channels_blocked({"options": {}}, browser_only_error) is False
+
+
+def test_bilibili_cdn_fallback_promotes_official_mirror_over_pcdn() -> None:
+    from engine.downloader import _is_bilibili_pcdn_url, _prefer_official_bilibili_cdn
+
+    pcdn_video = "https://xy112x82x162x39xy.mcdn.bilivideo.cn:8082/upgcxcode/01/02/1-30080.m4s?sig=1"
+    mirror_video = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/01/02/1-30080.m4s?sig=2"
+    pcdn_audio = "https://xy223x94x121x150xy.mcdn.bilivideo.cn:8082/upgcxcode/01/02/1-30280.m4s?sig=3"
+    mirror_audio = "https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/01/02/1-30280.m4s?sig=4"
+    pcdn_durl = "https://cn-gd-pcdn.szbdyd.com/video.mp4?sig=5"
+    mirror_durl = "https://upos-sz-mirrorhw.bilivideo.com/video.mp4?sig=6"
+
+    assert _is_bilibili_pcdn_url(pcdn_video) is True
+    assert _is_bilibili_pcdn_url(pcdn_durl) is True
+    assert _is_bilibili_pcdn_url(mirror_video) is False
+
+    original = {
+        "dash": {
+            "video": [{"id": 80, "baseUrl": pcdn_video, "base_url": pcdn_video, "backupUrl": [mirror_video]}],
+            "audio": [{"id": 30280, "baseUrl": pcdn_audio, "backup_url": [pcdn_video, mirror_audio]}],
+        },
+        "durl": [{"url": pcdn_durl, "backup_url": [mirror_durl]}],
+    }
+    rewritten = _prefer_official_bilibili_cdn(original)
+    assert rewritten["dash"]["video"][0]["baseUrl"] == mirror_video
+    assert rewritten["dash"]["video"][0]["base_url"] == mirror_video
+    assert rewritten["dash"]["audio"][0]["baseUrl"] == mirror_audio
+    assert rewritten["durl"][0]["url"] == mirror_durl
+    # 原字典不被就地篡改。
+    assert original["dash"]["video"][0]["baseUrl"] == pcdn_video
+
+
+def test_bilibili_list_url_normalization_and_winerror_10061_classification() -> None:
+    from engine.downloader import normalize_platform_url
+
+    assert normalize_platform_url(
+        "https://www.bilibili.com/list/ml123456?bvid=BV1wbnJ6mE5j&oid=999",
+    ) == "https://www.bilibili.com/video/BV1wbnJ6mE5j"
+    assert normalize_platform_url(
+        "https://www.bilibili.com/list/watchlater?oid=170001&p=2",
+    ) == "https://www.bilibili.com/video/av170001?p=2"
+    assert validate_supported_url(
+        "https://www.bilibili.com/medialist/play/ml123?bvid=BV1wbnJ6mE5j",
+    ) == "https://www.bilibili.com/video/BV1wbnJ6mE5j"
+
+    err = normalized_download_error(
+        RuntimeError(
+            "ERROR: [download] Got error: HTTPSConnection(host='xy112x82x162x39xy.mcdn.bilivideo.cn', port=8082): "
+            "Failed to establish a new connection: [WinError 10061] 由于目标计算机积极拒绝，无法连接。. Giving up after 4 retries",
+        ),
+        platform="bilibili",
+    )
+    assert err.code == "network_error"
+    assert err.retryable is True
+    assert "网络" in err.message

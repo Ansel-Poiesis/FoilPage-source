@@ -7,8 +7,11 @@ window.Videos = (() => {
   let contextMenu = null, menuAnchor = null, menuEvents = null, pageObserver = null, activePlayer = null;
   let scanTimer = null, scanGeneration = 0;
   const deleting = new Set();
+  const selectedIds = new Set();
+  let batchMode = false, batchBusy = false;
+  let cleaningMissing = false;
   let currentItems = new Map();
-  let availability = 'all', savedScroll = 0, pendingContext = null;
+  let availability = 'available', savedScroll = 0, pendingContext = null;
   let locatedVideoId = null, locateFrame = 0;
   let catalogLoaded = false;
   const playIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7Z"/></svg>';
@@ -146,6 +149,193 @@ window.Videos = (() => {
       if (!result?.ok) toast(result?.error || result?.message || "暂时无法打开视频位置", "error");
     } catch (_) { toast("暂时无法打开视频位置，请重试", "error"); }
   }
+  async function openExternalPlayer(item) {
+    if (!item.source_path) { toast("找不到本地视频路径", "error"); return; }
+    try {
+      const result = await AppApi.playMedia({ kind: "video", source_path: item.source_path });
+      if (!result?.ok) toast(result?.error || "暂时无法用系统播放器打开", "error");
+    } catch (_) { toast("暂时无法用系统播放器打开，请重试", "error"); }
+  }
+  async function startTranscribe(item) {
+    try {
+      const result = await AppApi.transcribeVideo(item.id);
+      if (result?.ok) {
+        if (Array.isArray(result.tasks)) AppState.tasks = result.tasks;
+        toast("已加入转写队列");
+        if (typeof refreshAll === "function") refreshAll();
+      } else if (result?.already) {
+        toast(result.error || "该视频已在转写队列中");
+      } else {
+        toast(result?.error || "无法开始转写，请重试", "error");
+      }
+    } catch (_) { toast("无法开始转写，请重试", "error"); }
+  }
+  async function retranscribeVideo(item, jobIds) {
+    try {
+      const result = await AppApi.retranscribe(jobIds);
+      if (result?.ok && result.created?.length) {
+        toast("已提交重新转写");
+        if (typeof refreshAll === "function") refreshAll();
+      } else {
+        toast(result?.error || "未能重新转写，请在任务页查看状态", "error");
+      }
+    } catch (_) { toast("重新转写失败，请重试", "error"); }
+  }
+  async function relinkMissingVideo(item) {
+    try {
+      const picked = await AppApi.pickOpenFile();
+      if (!picked?.ok || !picked.path) return;
+      const result = await AppApi.relinkVideo(item.id, picked.path);
+      if (!result?.ok) { toast(result?.error || "重新定位失败，请确认选择的是原视频文件", "error"); return; }
+      if (Array.isArray(result.tasks)) AppState.tasks = result.tasks;
+      if (AppState.currentView === "videos") {
+        if (Array.isArray(result.items)) { ++request; applyItems(result.items); }
+        else await refresh();
+      }
+      toast(result.message || "已重新关联原视频文件");
+    } catch (_) { toast("重新定位失败，请重试", "error"); }
+  }
+  function syncBatchUi() {
+    const grid = document.getElementById('videoGrid');
+    const toggle = document.getElementById('videoBatchToggle');
+    const bar = document.getElementById('videoBatchBar');
+    const countNode = document.getElementById('videoBatchCount');
+    const transBtn = document.getElementById('videoBatchTranscribeBtn');
+    const delBtn = document.getElementById('videoBatchDeleteBtn');
+    const allBtn = document.getElementById('videoBatchAllBtn');
+    const visibleCards = grid ? [...grid.querySelectorAll('.video-card')] : [];
+    const visibleIdList = visibleCards.map(c => c.dataset.videoId).filter(Boolean);
+    for (const id of [...selectedIds]) {
+      if (!currentItems.has(id)) selectedIds.delete(id);
+    }
+    if (!visibleIdList.length) batchMode = false;
+    if (grid) grid.classList.toggle('is-batch-mode', batchMode);
+    if (toggle) {
+      toggle.hidden = !visibleIdList.length;
+      toggle.textContent = batchMode ? '完成批量管理' : '批量管理';
+      toggle.setAttribute('aria-pressed', String(batchMode));
+    }
+    if (bar) bar.hidden = !batchMode;
+    visibleCards.forEach(card => {
+      const checked = selectedIds.has(card.dataset.videoId);
+      card.classList.toggle('is-selected', batchMode && checked);
+      const input = card.querySelector('.video-select-input');
+      if (input) input.checked = checked;
+    });
+    const chosen = [...selectedIds].map(id => currentItems.get(id)).filter(Boolean);
+    const playableCount = chosen.filter(item => item.available === true).length;
+    const deletableCount = chosen.filter(item => item.deletable === true).length;
+    if (countNode) countNode.textContent = `已选 ${chosen.length} 项`;
+    if (allBtn) {
+      const allSelected = visibleIdList.length > 0 && visibleIdList.every(id => selectedIds.has(id));
+      allBtn.textContent = allSelected ? '取消全选' : '全选当前';
+    }
+    if (transBtn) {
+      transBtn.disabled = batchBusy || playableCount === 0;
+      transBtn.textContent = playableCount > 0 ? `批量转写（${playableCount}）` : '批量转写';
+    }
+    if (delBtn) {
+      delBtn.disabled = batchBusy || deletableCount === 0;
+      delBtn.textContent = deletableCount > 0 ? `批量删除（${deletableCount}）` : '批量删除';
+    }
+  }
+  function toggleBatchSelect(id) {
+    if (!id) return;
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    syncBatchUi();
+  }
+  async function runBatchTranscribe() {
+    if (batchBusy) return;
+    const ids = [...selectedIds].filter(id => currentItems.get(id)?.available === true);
+    if (!ids.length) { toast('请先勾选可播放的视频', 'error'); return; }
+    batchBusy = true; syncBatchUi();
+    try {
+      const res = await AppApi.batchTranscribeVideos(ids);
+      if (!res?.ok) throw new Error(res?.error || '批量加入转写失败');
+      if (Array.isArray(res.tasks)) AppState.tasks = res.tasks;
+      selectedIds.clear(); batchMode = false;
+      syncBatchUi();
+      toast(res.message || `已加入转写队列 ${ids.length} 条`);
+      if (typeof refreshAll === 'function') refreshAll();
+    } catch (err) {
+      toast(err.message || '批量加入转写失败，请重试', 'error');
+    } finally {
+      batchBusy = false; syncBatchUi();
+    }
+  }
+  function confirmBatchDelete() {
+    if (batchBusy) return;
+    const ids = [...selectedIds].filter(id => currentItems.get(id)?.deletable === true);
+    if (!ids.length) { toast('所选视频当前不可删除', 'error'); return; }
+    stopPlayer();
+    const mask = openModal(
+      '批量删除视频',
+      `<p class="video-delete-title">将移除选中的 ${ids.length} 条视频</p><p class="video-delete-note">FoilPage 下载目录中的视频将删除本地文件，手动导入的外部视频仅移除记录并保留原文件；转写任务与文本库全部保留，正在转写的视频会自动跳过。</p><div class="video-delete-error" role="alert"></div>`,
+      '<button class="btn ghost" id="videoBatchDelCancel" type="button">取消</button><button class="btn danger" id="videoBatchDelConfirm" type="button">确认删除</button>'
+    );
+    const cancel = mask.querySelector('#videoBatchDelCancel'), confirm = mask.querySelector('#videoBatchDelConfirm'), error = mask.querySelector('.video-delete-error');
+    cancel.onclick = closeModal;
+    confirm.onclick = async () => {
+      if (batchBusy) return;
+      batchBusy = true; confirm.disabled = true; cancel.disabled = true; error.textContent = '';
+      try {
+        const res = await AppApi.batchDeleteVideos(ids);
+        if (!res?.ok) throw new Error(res?.error || '批量删除未完成');
+        if (mask.isConnected) closeModal();
+        if (Array.isArray(res.tasks)) AppState.tasks = res.tasks;
+        selectedIds.clear(); batchMode = false;
+        if (AppState.currentView === 'videos') {
+          if (Array.isArray(res.items)) { ++request; applyItems(res.items); }
+          else await refresh();
+        }
+        toast(res.message || `已移除 ${res.removed || ids.length} 条视频`);
+      } catch (err) {
+        const message = err.message || '批量删除失败，请重试';
+        if (mask.isConnected) error.textContent = message;
+        else toast(message, 'error');
+      } finally {
+        batchBusy = false; syncBatchUi();
+        if (mask.isConnected) { confirm.disabled = false; cancel.disabled = false; }
+      }
+    };
+  }
+  function confirmCleanMissing() {
+    if (cleaningMissing) return;
+    const missingItems = [...currentItems.values()].filter(item => item.available !== true && item.deletable !== false);
+    if (!missingItems.length) { toast("没有可清理的失效视频记录"); return; }
+    stopPlayer();
+    const mask = openModal(
+      "清理全部失效记录",
+      `<p class="video-delete-title">将移除 ${missingItems.length} 条文件已缺失的视频记录</p><p class="video-delete-note">仅清理视频库中已失效的本地路径索引，不会删除磁盘上的任何文件，转写任务与文本库全部保留。</p><div class="video-delete-error" role="alert"></div>`,
+      '<button class="btn ghost" id="videoCleanCancel" type="button">取消</button><button class="btn danger" id="videoCleanConfirm" type="button">确认清理</button>'
+    );
+    const cancel = mask.querySelector("#videoCleanCancel"), confirm = mask.querySelector("#videoCleanConfirm"), error = mask.querySelector(".video-delete-error");
+    cancel.onclick = closeModal;
+    confirm.onclick = async () => {
+      if (cleaningMissing) return;
+      cleaningMissing = true; confirm.disabled = true; cancel.disabled = true; error.textContent = "";
+      try {
+        const result = await AppApi.removeMissingVideos();
+        if (!result?.ok) throw new Error(result?.error || "清理失败，请重试");
+        if (mask.isConnected) closeModal();
+        if (Array.isArray(result.tasks)) AppState.tasks = result.tasks;
+        if (AppState.currentView === "videos") {
+          availability = 'available';
+          if (Array.isArray(result.items)) { ++request; applyItems(result.items); }
+          else await refresh();
+        }
+        toast(result.message || "已清理失效视频记录");
+      } catch (failure) {
+        const message = failure.message || "清理失败，请重试";
+        if (mask.isConnected) error.textContent = message;
+        else toast(message, "error");
+      } finally {
+        cleaningMissing = false;
+        if (mask.isConnected) { confirm.disabled = false; cancel.disabled = false; }
+      }
+    };
+  }
   function confirmDelete(item) {
     if (item.deletable !== true || deleting.has(item.id)) return;
     stopPlayer();
@@ -191,26 +381,126 @@ window.Videos = (() => {
     menuAnchor = anchor; anchor.setAttribute("aria-expanded", "true");
     const menu = document.createElement("div"); contextMenu = menu;
     menu.className = "ctx-menu video-context-menu"; menu.setAttribute("role","menu"); menu.setAttribute("aria-label", "视频操作"); menu.tabIndex = -1;
-    const actions = [
-      {label:"打开所在位置",icon:'<path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/>',disabled:item.available !== true,run:()=>openLocation(item)},
-      {label:item.delete_label || "删除",icon:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',disabled:item.deletable !== true || deleting.has(item.id),danger:true,run:()=>confirmDelete(item)},
-    ];
     const taskIds = Array.isArray(item.task_ids) ? item.task_ids : [];
+    const jobIds = taskIds.filter(id => id.startsWith('job:'));
     const visibleTasks = taskIds.filter(id => AppState.tasks.some(task => task.task_id === id));
-    if (taskIds.some(id => id.startsWith('job:'))) actions.splice(1, 0, {
-      label: '查看转写结果', icon: '<path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/>',
-      run: () => MaterialNavigation.go('library', {taskIds: taskIds.filter(id => id.startsWith('job:'))}),
+    const coverButton = anchor.closest('.video-card')?.querySelector('.video-cover');
+    const sourceUrl = typeof item.source_url === 'string' ? item.source_url.trim() : '';
+    const httpSourceUrl = /^https?:\/\//i.test(sourceUrl) ? sourceUrl : '';
+    const groups = [];
+
+    const primaryGroup = [];
+    if (item.available === true) {
+      primaryGroup.push({
+        label: "播放视频",
+        icon: '<polygon points="6 4 20 12 6 20 6 4"/>',
+        run: () => play(item, coverButton || anchor),
+      });
+      if (item.source_path) {
+        primaryGroup.push({
+          label: "用系统播放器打开",
+          icon: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/>',
+          run: () => openExternalPlayer(item),
+        });
+      }
+      primaryGroup.push(jobIds.length ? {
+        label: "重新转写",
+        icon: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+        run: () => retranscribeVideo(item, jobIds),
+      } : {
+        label: "开始转写",
+        icon: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
+        run: () => startTranscribe(item),
+      });
+    }
+    if (primaryGroup.length) groups.push(primaryGroup);
+
+    const locateGroup = [];
+    if (item.available !== true) {
+      locateGroup.push({
+        label: "重新定位文件…",
+        icon: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
+        run: () => relinkMissingVideo(item),
+      });
+    }
+    locateGroup.push({
+      label: "打开所在位置",
+      icon: '<path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/>',
+      disabled: item.available !== true,
+      run: () => openLocation(item),
     });
-    if (visibleTasks.length) actions.splice(1, 0, {
-      label: '在任务中定位', icon: '<path d="M9 6h11M9 12h11M9 18h11M3 6h1M3 12h1M3 18h1"/>',
-      run: () => MaterialNavigation.go('workbench', {taskIds: visibleTasks}),
+    if (visibleTasks.length) {
+      locateGroup.push({
+        label: '在任务中定位',
+        icon: '<path d="M9 6h11M9 12h11M9 18h11M3 6h1M3 12h1M3 18h1"/>',
+        run: () => MaterialNavigation.go('workbench', {taskIds: visibleTasks}),
+      });
+    }
+    if (jobIds.length) {
+      locateGroup.push({
+        label: '查看转写结果',
+        icon: '<path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/>',
+        run: () => MaterialNavigation.go('library', {taskIds: jobIds}),
+      });
+    }
+    groups.push(locateGroup);
+
+    const copyGroup = [];
+    if (httpSourceUrl) {
+      copyGroup.push({
+        label: "打开原视频网页",
+        icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>',
+        run: () => AppApi.openUrl(httpSourceUrl).then(res => { if (res?.ok === false) toast(res.error || "无法打开网页", "error"); }).catch(() => toast("无法打开网页", "error")),
+      });
+    }
+    if (sourceUrl) {
+      copyGroup.push({
+        label: "复制原视频链接",
+        icon: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+        run: () => copyText(sourceUrl, "已复制原视频链接"),
+      });
+    }
+    if (item.source_path) {
+      copyGroup.push({
+        label: "复制文件路径",
+        icon: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+        run: () => copyText(item.source_path, "已复制文件路径"),
+      });
+    }
+    if (copyGroup.length) groups.push(copyGroup);
+
+    groups.push([{
+      label: item.delete_label || "删除",
+      icon: '<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
+      disabled: item.deletable !== true || deleting.has(item.id),
+      danger: true,
+      run: () => confirmDelete(item),
+    }]);
+
+    const list = document.createElement("div");
+    list.className = "menu-list";
+    groups.forEach((group, groupIndex) => {
+      if (groupIndex > 0) {
+        const sep = document.createElement("div");
+        sep.className = "menu-sep";
+        sep.setAttribute("role", "separator");
+        list.append(sep);
+      }
+      group.forEach(action => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ctx-item menu-item" + (action.danger ? " danger" : "");
+        button.setAttribute("role", "menuitem");
+        button.disabled = Boolean(action.disabled);
+        button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+action.icon+'</svg>';
+        const label = document.createElement("span");
+        label.textContent = action.label;
+        button.append(label);
+        button.onclick = () => { closeMenu(true); action.run(); };
+        list.append(button);
+      });
     });
-    actions.forEach(action => {
-      const button = document.createElement("button"); button.type = "button"; button.className = "ctx-item" + (action.danger ? " danger" : ""); button.setAttribute("role","menuitem"); button.disabled = action.disabled;
-      button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+action.icon+'</svg>';
-      const label = document.createElement("span"); label.textContent = action.label; button.append(label);
-      button.onclick = () => { closeMenu(true); action.run(); }; menu.append(button);
-    });
+    menu.append(list);
     if (item.deletable !== true && item.deletion_note) { const note = document.createElement("div"); note.className = "video-menu-note"; note.textContent = item.deletion_note; menu.append(note); }
     document.body.append(menu);
     const pad = 12, gap = 6;
@@ -239,7 +529,18 @@ window.Videos = (() => {
       buttons[next]?.focus();
     }, {capture:true,signal});
     window.addEventListener("resize",()=>closeMenu(),{signal});
-    document.addEventListener("scroll",event=>{if(!menu.contains(event.target))closeMenu();},{capture:true,signal});
+    const initialScroll = new WeakMap();
+    for (let node = anchor; node && node !== document; node = node.parentElement) {
+      initialScroll.set(node, `${node.scrollTop}:${node.scrollLeft}`);
+    }
+    initialScroll.set(document, `${window.scrollY}:${window.scrollX}`);
+    document.addEventListener("scroll",event=>{
+      if(menu.contains(event.target)) return;
+      const target = event.target;
+      const current = target === document ? `${window.scrollY}:${window.scrollX}` : `${target?.scrollTop}:${target?.scrollLeft}`;
+      if (initialScroll.has(target) && initialScroll.get(target) === current) return;
+      closeMenu();
+    },{capture:true,signal});
     (buttons[0] || menu).focus({preventScroll:true});
   }
   async function play(item, button) {
@@ -291,8 +592,19 @@ window.Videos = (() => {
     closeMenu(); grid.replaceChildren();
     grid.classList.toggle('is-missing-list', availability === 'missing');
     if (!items.length) {
+      const missingCount = [...currentItems.values()].filter(item => item.available !== true).length;
+      if (currentItems.size && availability === 'available' && missingCount > 0) {
+        grid.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${playIcon}</span><div class="big">当前没有可播放的视频</div><div class="sub">还有 ${missingCount} 条原文件已移走的历史记录，可在筛选下拉中查看、重定位或一键清理。</div><div class="empty-actions"><button class="btn primary small" type="button" data-act="download">下载视频</button><button class="btn ghost small" type="button" data-act="missing">查看缺失记录</button></div></div>`;
+        grid.querySelector('[data-act="download"]').onclick = () => switchView("links");
+        grid.querySelector('[data-act="missing"]').onclick = () => {
+          availability = 'missing';
+          applyItems([...currentItems.values()]);
+          document.getElementById('videoGrid').scrollTop = 0;
+        };
+        return;
+      }
       if (currentItems.size && availability !== 'all') {
-        grid.innerHTML = '<div class="empty"><div class="big">没有匹配的视频</div><div class="sub">切换可用性筛选即可查看其他视频。</div><button class="btn small" type="button">查看全部视频</button></div>';
+        grid.innerHTML = '<div class="empty"><div class="big">没有匹配的视频</div><div class="sub">切换筛选即可查看其他视频。</div><button class="btn small" type="button">查看全部视频</button></div>';
         grid.querySelector('button').onclick = resetFilters;
         return;
       }
@@ -335,7 +647,17 @@ window.Videos = (() => {
       button.append(glyph, coverNote);
       const time = duration(item.duration_seconds);
       if (time) { const badge = document.createElement("span"); badge.className = "video-duration"; badge.textContent = time; button.append(badge); }
-      button.onclick = () => play(item,button);
+      button.onclick = () => { if (batchMode) toggleBatchSelect(item.id); else play(item, button); };
+      const selectLabel = document.createElement("label");
+      selectLabel.className = "video-select-check";
+      selectLabel.setAttribute("aria-label", "选择 " + (item.title || "未命名视频"));
+      const selectInput = document.createElement("input");
+      selectInput.type = "checkbox";
+      selectInput.className = "video-select-input";
+      selectInput.checked = selectedIds.has(item.id);
+      selectInput.onchange = () => toggleBatchSelect(item.id);
+      selectLabel.onclick = event => event.stopPropagation();
+      selectLabel.append(selectInput);
       const more = document.createElement("button"); more.type = "button"; more.className = "icon-btn video-menu-trigger"; more.setAttribute("aria-label", "视频操作 " + (item.title || "未命名视频")); more.setAttribute("aria-haspopup","menu"); more.setAttribute("aria-expanded","false");
       more.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
       more.onclick = () => contextMenu && menuAnchor === more ? closeMenu(true) : showMenu(item,more);
@@ -355,10 +677,11 @@ window.Videos = (() => {
         const path = document.createElement('div'); path.className = 'video-path';
         path.textContent = item.source_path; path.title = item.source_path; info.append(path);
       }
-      wrap.append(button, more, info); card.append(wrap); built.push(card);
+      wrap.append(selectLabel, button, more, info); card.append(wrap); built.push(card);
     });
     if (availability === 'missing') { masonryCards = []; grid.append(...built); }
     else layoutMasonry(grid, built);
+    syncBatchUi();
     watchGrid(grid);
     grid.scrollTop = scroll;
     if (focusId) {
@@ -426,6 +749,38 @@ window.Videos = (() => {
     });
     gridObserver.observe(grid);
   }
+  function syncFilterControl(counts) {
+    const select = document.getElementById('videoAvailabilityFilter');
+    if (select) {
+      const optAvailable = select.querySelector('option[value="available"]');
+      const optAll = select.querySelector('option[value="all"]');
+      let optMissing = select.querySelector('option[value="missing"]');
+      if (optAvailable) optAvailable.textContent = `可播放（${counts.available}）`;
+      if (optAll) optAll.textContent = `全部视频（${counts.all}）`;
+      const showMissing = counts.missing > 0 || availability === 'missing';
+      if (showMissing) {
+        if (!optMissing) {
+          optMissing = document.createElement('option');
+          optMissing.value = 'missing';
+          select.append(optMissing);
+        }
+        optMissing.textContent = `文件已缺失（${counts.missing}）`;
+      } else if (optMissing) {
+        optMissing.remove();
+      }
+      select.value = availability;
+    }
+    const banner = document.getElementById('videoMissingBanner');
+    if (banner) {
+      const cleanable = [...currentItems.values()].filter(item => item.available !== true && item.deletable !== false).length;
+      banner.hidden = !(availability === 'missing' && counts.missing > 0);
+      const cleanBtn = document.getElementById('cleanMissingVideosBtn');
+      if (cleanBtn) {
+        cleanBtn.disabled = cleaningMissing || cleanable === 0;
+        cleanBtn.textContent = cleanable > 0 ? `清理全部失效记录（${cleanable}）` : '清理全部失效记录';
+      }
+    }
+  }
   function applyItems(items) {
     listState('');
     const safeItems = items.filter(item => item && typeof item.id === "string");
@@ -436,10 +791,7 @@ window.Videos = (() => {
     if (key !== lastItemsKey || !document.querySelector('#videoGrid > *')) { lastItemsKey = key; cards(filtered); }
     const missing = safeItems.filter(item => item.available !== true).length;
     const counts = {all: safeItems.length, available: safeItems.length - missing, missing};
-    document.querySelectorAll('[data-video-filter]').forEach(button => {
-      button.setAttribute('aria-pressed', String(button.dataset.videoFilter === availability));
-      button.querySelector('span').textContent = counts[button.dataset.videoFilter];
-    });
+    syncFilterControl(counts);
     setStatus('');
     if (pendingContext) {
       const target = pendingContext;
@@ -506,7 +858,7 @@ window.Videos = (() => {
     const host = document.getElementById("page-videos");
     stopLocating();
     if (context?.videoId) { availability = 'all'; }
-    else if (context) { availability = context.availability || 'all'; }
+    else if (context?.availability) { availability = context.availability; }
     pendingContext = context || {scrollTop: savedScroll};
     closeMenu(); stopPlayer(); stopScanPoll();
     if (!pageObserver) {
@@ -519,17 +871,34 @@ window.Videos = (() => {
     catalogLoaded = false;
     host.innerHTML = '<div class="videos-layout"><div class="videos-toolbar"><span id="videosStatus" class="videos-status" role="status" aria-live="polite"></span></div><div class="videos-content"><div id="videoGrid" class="video-grid" aria-label="已下载的视频"></div><div id="videosReadState" class="media-read-state" role="status" aria-live="polite" hidden><span class="media-read-symbol" aria-hidden="true">'+playIcon+'</span><h2>正在读取视频</h2><p>正在整理本地视频与封面</p><button class="btn small" type="button" hidden>重新读取</button></div></div></div>';
     const toolbar = host.querySelector('.videos-toolbar');
-    toolbar.insertAdjacentHTML('afterbegin', '<div class="video-browse-tools"><div class="video-filters" role="group" aria-label="视频可用性"><button type="button" data-video-filter="all">全部 <span></span></button><button type="button" data-video-filter="available">可播放 <span></span></button><button type="button" data-video-filter="missing">位置待恢复 <span></span></button></div></div>');
+    toolbar.insertAdjacentHTML('afterbegin', '<div class="video-browse-tools"><div class="video-filter-bar"><select id="videoAvailabilityFilter" class="video-filter-select" aria-label="视频筛选"><option value="available">可播放</option><option value="all">全部视频</option><option value="missing">文件已缺失</option></select><button id="videoBatchToggle" class="btn ghost small" type="button" aria-pressed="false" hidden>批量管理</button></div></div><div id="videoBatchBar" class="video-batch-bar" hidden><span id="videoBatchCount" class="video-batch-count">已选 0 项</span><div class="video-batch-actions"><button id="videoBatchAllBtn" class="btn ghost small" type="button">全选当前</button><button id="videoBatchTranscribeBtn" class="btn primary small" type="button" disabled>批量转写</button><button id="videoBatchDeleteBtn" class="btn danger small" type="button" disabled>批量删除</button></div></div><div id="videoMissingBanner" class="video-missing-banner" hidden><span>以下记录的本地原文件已不在原路径。可单独重新定位，或一键清理失效索引（保留转写任务与文本库）。</span><button id="cleanMissingVideosBtn" class="btn danger small" type="button">清理全部失效记录</button></div>');
     const grid = document.getElementById('videoGrid');
     for (const event of ['wheel', 'pointerdown', 'keydown']) grid.addEventListener(event, stopLocating, {passive: true});
-    toolbar.querySelectorAll('[data-video-filter]').forEach(button => {
-      button.setAttribute('aria-pressed', String(button.dataset.videoFilter === availability));
-      button.onclick = () => {
-        stopLocating();
-        availability = button.dataset.videoFilter; pendingContext = null;
-        if (catalogLoaded) applyItems([...currentItems.values()]); document.getElementById('videoGrid').scrollTop = 0;
-      };
-    });
+    const filterSelect = document.getElementById('videoAvailabilityFilter');
+    filterSelect.value = availability;
+    filterSelect.onchange = () => {
+      stopLocating();
+      availability = filterSelect.value || 'available';
+      selectedIds.clear();
+      pendingContext = null;
+      if (catalogLoaded) applyItems([...currentItems.values()]);
+      document.getElementById('videoGrid').scrollTop = 0;
+    };
+    document.getElementById('videoBatchToggle').onclick = () => {
+      batchMode = !batchMode;
+      if (!batchMode) selectedIds.clear();
+      syncBatchUi();
+    };
+    document.getElementById('videoBatchAllBtn').onclick = () => {
+      const ids = [...document.querySelectorAll('#videoGrid .video-card')].map(c => c.dataset.videoId).filter(Boolean);
+      const allSelected = ids.length > 0 && ids.every(id => selectedIds.has(id));
+      if (allSelected) ids.forEach(id => selectedIds.delete(id));
+      else ids.forEach(id => selectedIds.add(id));
+      syncBatchUi();
+    };
+    document.getElementById('videoBatchTranscribeBtn').onclick = runBatchTranscribe;
+    document.getElementById('videoBatchDeleteBtn').onclick = confirmBatchDelete;
+    document.getElementById('cleanMissingVideosBtn').onclick = confirmCleanMissing;
     // 刷新按钮上移顶栏：位于「视频」标题右侧的动作区（先生 2026-10-25）。
     const actions = document.getElementById("viewActions");
     actions.replaceChildren();
@@ -552,6 +921,8 @@ window.Videos = (() => {
     if (gridObserver) { gridObserver.disconnect(); gridObserver = null; }
     cancelAnimationFrame(masonryFrame); masonryFrame = 0;
     masonryCards = [];
+    selectedIds.clear();
+    batchMode = false;
     currentItems = new Map();
     lastItemsKey = '';
     catalogLoaded = false;

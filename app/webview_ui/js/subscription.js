@@ -84,7 +84,18 @@ window.Subscription = (() => {
       if (!valid()) return;
       if (!start?.ok) { toast(start?.error || '登录暂不可用', 'error'); return; }
       if(method==='web'){
-        webMask=openModal('通过网页登录','<div class="desktop-login-confirm"><h2>正在通过浏览器登录…</h2></div>','<button class="btn ghost" id="cancelWebLogin">取消</button>');
+        webMask=openModal(
+          '通过网页登录',
+          '<div class="desktop-login-confirm"><h2>正在通过浏览器登录…</h2><p class="modal-note">请在浏览器窗口完成登录（支持 GitHub 或邮箱）。若页面未弹出，可点击下方按钮重新打开。</p></div>',
+          '<button class="btn ghost" id="reopenWebLogin" type="button">重新打开浏览器</button><button class="btn ghost" id="cancelWebLogin" type="button">取消</button>',
+        );
+        webMask.querySelector('#reopenWebLogin').onclick=async()=>{
+          try{
+            const reopened=await AppApi.webLoginReopen();
+            if(reopened?.ok) toast('已重新打开浏览器登录页');
+            else toast(reopened?.error || '未能打开浏览器，请重试','error');
+          }catch(_){toast('未能打开浏览器，请重试','error');}
+        };
         webMask.querySelector('#cancelWebLogin').onclick=()=>{cancelled=true;closeModal();};
       }else toast('已打开浏览器，授权后自动登录…');
       const deadline = Date.now() + (method==='web'?600000:120000);
@@ -107,8 +118,12 @@ window.Subscription = (() => {
         }
         if (poll?.status === 'device_limit') {
           resolved=true;
+          if(webMask?.isConnected){webMask=null;closeModal();}
           deviceManagementPending = true;
-          toast('设备数量已达上限，请解绑旧设备后继续登录'); render(); return;
+          toast('设备数量已达上限，请解绑旧设备后继续登录');
+          if (AppState.currentView !== 'subscription') switchView('subscription');
+          else render();
+          return;
         }
         if (!poll || ['invalid', 'bad_license','account_link_required','denied','cancelled','expired','error'].includes(poll.status)) {
           toast(poll?.error || '登录未完成，请重试', 'error'); return;
@@ -139,6 +154,22 @@ window.Subscription = (() => {
     } catch (_) { /* Next visit can retry synchronization without changing the account locally. */ }
   }
 
+  function observeServiceContract(server, contract) {
+    const target = String(server || '');
+    if (!target || target !== serviceKey() || !contract || typeof contract !== 'object') return;
+    PublicTerms.observe(contract);
+    emailCapabilities.revision++;
+    emailCapabilities.key = target;
+    emailCapabilities.methods = contract.login_methods || {};
+    emailCapabilities.checking = false;
+    AccountAuth.refresh();
+  }
+
+  function getCachedLoginMethods(server) {
+    const target = String(server || serviceKey());
+    return target && emailCapabilities.key === target ? emailCapabilities.methods : null;
+  }
+
   function openLogin({intent='login', trigger, onSuccess, onDeviceLimit, isCurrent} = {}) {
     if (deviceManagementPending || actionBusy.has('login') || actionBusy.has('logout') || actionBusy.has('profile')) return false;
     const purpose = intent === 'bind' ? 'bind' : 'login';
@@ -147,22 +178,27 @@ window.Subscription = (() => {
     const current = typeof isCurrent === 'function' ? isCurrent : () => AppState.currentView === sourceView;
     const server = serviceKey();
     if (document.getElementById('accountAuthModal')) { AccountAuth.refresh(); return true; }
-    // Reopening a failed check retries it; the current entry check remains single-flight.
-    if (sourceView === 'subscription') {
-      if (!emailCapabilities.checking && (emailCapabilities.key !== server || emailCapabilities.methods.email !== true)) retryLoginService();
-    } else {
+    const probeService = () => {
+      const targetServer = serviceKey();
       const revision = ++emailCapabilities.revision;
-      emailCapabilities.key = server; emailCapabilities.methods = {}; emailCapabilities.checking = !!server;
-      const request = server ? AppApi.checkSubscriptionService() : AppApi.subscriptionContract();
+      emailCapabilities.key = targetServer; emailCapabilities.methods = {}; emailCapabilities.checking = !!targetServer;
+      AccountAuth.refresh();
+      const request = targetServer ? AppApi.checkSubscriptionService() : AppApi.subscriptionContract();
       request.then(contract => {
-        if (revision !== emailCapabilities.revision || server !== serviceKey() || !current()) return;
+        if (revision !== emailCapabilities.revision || targetServer !== serviceKey() || !current()) return;
         PublicTerms.observe(contract);
         emailCapabilities.methods = contract?.login_methods || {}; emailCapabilities.checking = false;
         AccountAuth.refresh();
       }).catch(() => {
-        if (revision !== emailCapabilities.revision || server !== serviceKey() || !current()) return;
+        if (revision !== emailCapabilities.revision || targetServer !== serviceKey() || !current()) return;
         emailCapabilities.methods = {}; emailCapabilities.checking = false; AccountAuth.refresh();
       });
+    };
+    // Reopening a failed check retries it; reuse a verified capability snapshot when fresh.
+    if (sourceView === 'subscription') {
+      if (!emailCapabilities.checking && (emailCapabilities.key !== server || emailCapabilities.methods.email !== true)) retryLoginService();
+    } else if (!emailCapabilities.checking && (emailCapabilities.key !== server || emailCapabilities.methods.email !== true)) {
+      probeService();
     }
     emailLoginState.refresh = () => AccountAuth.refresh();
     AccountAuth.open({
@@ -170,7 +206,9 @@ window.Subscription = (() => {
       cooldownKey:() => serviceKey(),
       isReady:() => !!serviceKey() && emailCapabilities.key === serviceKey() && emailCapabilities.methods.email === true,
       isBlocked:() => deviceManagementPending || actionBusy.has('login') || actionBusy.has('logout') || actionBusy.has('profile'),
-      getUnavailableHint:() => emailCapabilities.checking ? '正在检查登录服务，可先填写邮箱' : '邮箱登录暂未开放，请检查服务配置',
+      canRetry:() => !!serviceKey() && !emailCapabilities.checking && emailCapabilities.methods.email !== true,
+      onRetry:() => { if (sourceView === 'subscription') retryLoginService(); else probeService(); },
+      getUnavailableHint:() => emailCapabilities.checking ? '正在检查登录服务，可先填写邮箱' : '邮箱登录暂未开放，请检查服务配置或重试连接',
       onBusy:() => refreshActions(),
       onSend:async email => {
         const revision = authRevision, key = accountKey();
@@ -301,8 +339,8 @@ window.Subscription = (() => {
       const credits = paused ? accountRecordedBalance ?? active.credit_balance ?? 0 : active.credit_balance ?? active.agent_usage_remaining ?? 0;
       balance.textContent = unlimited ? '余额 ∞ 积分' : s().account_login_token || paused ? (paused ? '保留 ' : '余额 ') + credits.toLocaleString('zh-CN') + ' 积分' : '';
       balance.classList.toggle('is-unlimited', unlimited);
-      if(unlimited)balance.setAttribute('aria-label','内测积分不限量');else balance.removeAttribute('aria-label');
-      expiry.textContent = unlimited ? '内测已启用' : active.active && active.expires_at ? '至 ' + String(active.expires_at).slice(0, 10) : '';
+      if(unlimited)balance.setAttribute('aria-label','卡密积分不限量');else balance.removeAttribute('aria-label');
+      expiry.textContent = unlimited ? '卡密已生效' : active.active && active.expires_at ? '至 ' + String(active.expires_at).slice(0, 10) : '';
       refreshBetaCard();
       const expires = Date.parse(active.beta_access?.expires_at || '');
       if (unlimited && Number.isFinite(expires)) betaExpiryTimer=setTimeout(()=>{if(currentView())refreshSummary();},Math.min(expires-Date.now()+1,2147483647));
@@ -316,11 +354,11 @@ window.Subscription = (() => {
     }).catch(() => { if (currentView()) status.textContent = '暂无法读取'; });
 
     const betaDetails = document.createElement('details'); betaDetails.id = 'betaCardDetails'; betaDetails.className = 'beta-card-details';
-    const betaSummary = document.createElement('summary'); betaSummary.textContent = '兑换码（内测卡）';
+    const betaSummary = document.createElement('summary'); betaSummary.textContent = '卡密兑换';
     betaDetails.open = !!s().account_login_token;
     const betaForm = document.createElement('form'); betaForm.className = 'beta-card-form';
     const betaInput = document.createElement('input'); betaInput.id = 'betaCardCode'; betaInput.type = 'password';
-    betaInput.className = 'ctrl'; betaInput.placeholder = '输入卡密'; betaInput.setAttribute('aria-label','内测卡密');
+    betaInput.className = 'ctrl'; betaInput.placeholder = '输入卡密'; betaInput.setAttribute('aria-label','兑换卡密');
     betaInput.autocomplete = 'off'; betaInput.spellcheck = false; betaInput.maxLength = 96;
     const betaSubmit = document.createElement('button'); betaSubmit.type = 'submit'; betaSubmit.id = 'redeemBetaCardBtn';
     betaSubmit.className = 'btn small'; betaSubmit.textContent = '兑换';
@@ -333,7 +371,7 @@ window.Subscription = (() => {
       betaSubmit.disabled = !s().account_login_token || !window.AccountAccess.allowed() || actionBusy.has('beta_redeem') || actionBusy.has('logout');
       betaInput.disabled = actionBusy.has('beta_redeem') || actionBusy.has('logout');
       betaSubmit.textContent = actionBusy.has('beta_redeem') ? '正在兑换…' : '兑换';
-      betaSummary.textContent = enabled ? '内测已启用' : '兑换码（内测卡）';
+      betaSummary.textContent = enabled ? '卡密已生效' : '卡密兑换';
       betaBalance.hidden = !enabled;
       betaBalance.textContent = enabled ? '原有余额 ' + (active.credit_balance ?? 0).toLocaleString('zh-CN') + ' 积分' : '';
       if (!s().account_login_token) {betaInput.value='';betaMessage.textContent='请先登录';}
@@ -343,7 +381,7 @@ window.Subscription = (() => {
       event.preventDefault();
       if (betaSubmit.disabled || actionBusy.has('beta_redeem') || betaConsentPending) return;
       const card = betaInput.value.trim();
-      if (!/^sjbeta_[a-f0-9]{64}$/.test(card)) {betaInput.setAttribute('aria-invalid','true');betaMessage.textContent='请输入完整的内测卡密';return;}
+      if (!/^sjbeta_[a-f0-9]{64}$/.test(card)) {betaInput.setAttribute('aria-invalid','true');betaMessage.textContent='请输入完整的卡密';return;}
       const requestAccountBeforeConsent = accountKey();
       betaConsentPending = true;
       try {if (!await PublicTerms.ensureAccepted() || requestAccountBeforeConsent !== accountKey() || !currentView() || !window.AccountAccess.allowed()) return;}
@@ -351,7 +389,7 @@ window.Subscription = (() => {
       betaInput.removeAttribute('aria-invalid'); actionBusy.add('beta_redeem'); refreshBetaCard();
       const requestAccount = accountKey(), revision = authRevision;
       const valid = () => currentView() && revision === authRevision && requestAccount === accountKey() && window.AccountAccess.allowed();
-      betaMessage.textContent = '正在确认内测权益…';
+      betaMessage.textContent = '正在兑换卡密…';
       try {
         const result = await AppApi.redeemBetaCard(card);
         if (!valid()) return;
@@ -364,12 +402,12 @@ window.Subscription = (() => {
         if (!valid()) return;
         if(statusRevision!==s().account_access?.revision){betaMessage.textContent='权益已更新，请刷新';return;}
         active=verified || active;AppState.subscription=active;refreshSummary();renderCards();
-        betaMessage.textContent = betaEnabled(active) ? '内测权益已启用' : '兑换已提交，权益尚未同步，请刷新';
+        betaMessage.textContent = betaEnabled(active) ? '卡密已兑换生效' : '兑换已提交，权益尚未同步，请刷新';
       } catch (_) {if(valid()){betaInput.value='';betaMessage.textContent='暂时无法兑换，请重试';}}
       finally {actionBusy.delete('beta_redeem');refreshActions();}
     };
     betaInput.addEventListener('input',()=>{betaInput.removeAttribute('aria-invalid');betaMessage.textContent='';});
-    const betaHint = document.createElement('p');betaHint.className='set-hint';betaHint.textContent='兑换后托管积分不限量，原余额保留；内测可撤销，并发与费用保护仍有效。';
+    const betaHint = document.createElement('p');betaHint.className='set-hint';betaHint.textContent='输入卡密兑换云端托管权益，原有积分余额保留。';
     betaForm.append(betaInput,betaSubmit);betaDetails.append(betaSummary,betaHint,betaForm,betaMessage,betaBalance);pane.append(betaDetails);
     PublicTerms.notice(pane);
     const tiers = group('云端积分');
@@ -521,25 +559,7 @@ window.Subscription = (() => {
           && Array.isArray(serviceContract.available_plans) && serviceContract.available_plans.includes(p.id);
         const unknown = servicePhase === 'loading' || (!checkoutReady && paymentPhase === 'loading' && !['error','unconfigured'].includes(servicePhase));
         const disconnected = servicePhase === 'error' || (!checkoutReady && paymentPhase === 'error');
-        let periodControl;
-        if (hasConfirmedOffer && AppState.releaseChannel==='test') {
-          const select = document.createElement('select'); select.className = 'ctrl plan-period'; select.id = 'planPeriod-' + p.id;
-          select.setAttribute('aria-label', p.name + '购买周期');
-          for (const [period, label, offer] of [['month', '月付', monthly], ['year', '年付', null]]) {
-            const option = document.createElement('option'); option.value = period;
-            const ready = !!offer && Number.isSafeInteger(offer.credits) && offer.credits > 0;
-            const blocked=displayOffer(p.id,period==='month'?1:12)?.status==='merchant_limit';
-            option.disabled = !ready; option.textContent = period==='year' ? '年付（敬请期待）' : label + (ready ? '' : blocked ? '（'+limitReason()+'）' : '（暂未开放）'); select.appendChild(option);
-          }
-          select.value = selectedPeriod; select.disabled = actionBusy.has('checkout')
-            || ![monthly, yearly].some(offer => offer && Number.isSafeInteger(offer.credits) && offer.credits > 0);
-          select.onchange = () => {
-            const offer = select.value === 'year' ? yearly : select.value === 'month' ? monthly : null;
-            if (select.value==='month' && offer && Number.isSafeInteger(offer.credits) && offer.credits > 0) planPeriodSelections.set(selectionKey, select.value);
-            renderCards(); document.getElementById(select.id)?.focus({preventScroll:true});
-          };
-          periodControl = select;
-        }
+        const periodControl = undefined;
         const alternateOffer = selectedPeriod === 'year' ? monthlyDisplay : yearlyDisplay;
         const alternate = alternateOffer ? offerPrice(alternateOffer)
           + (selectedPeriod === 'month' ? annualDiscount(monthlyDisplay, yearlyDisplay) : '')
@@ -552,7 +572,7 @@ window.Subscription = (() => {
           periodControl,
           price: primaryDisplay ? offerPrice(primaryDisplay) : hasDisplayPrice ? (selectedPeriod === 'year' ? '年付暂未开放' : '月付暂未开放') : draftPrice(p.price),
           selectedQuota: primaryDisplay ? Number.isSafeInteger(primaryDisplay.credits) && primaryDisplay.credits>0 ? '本次 ' + primaryDisplay.credits.toLocaleString('zh-CN') + ' 积分' : '积分额度待确认' : '',
-          annual: AppState.releaseChannel==='test' ? '敬请期待' : '',
+          annual: '',
           alternateLabel: hasDisplayPrice && selectedPeriod === 'year' ? '月付' : '年付',
           note: blockedReason,
           current: isCurrent,
@@ -937,7 +957,13 @@ window.Subscription = (() => {
       refreshBuyerControls = () => {
         if (!currentView()) return;
         const configured = serviceContract.buyer_verification?.configured === true;
-        buyerGroup.hidden = !buyerRequired() && !configured;
+        const redeemEnabled = serviceContract.payments?.redeem === true;
+        const hideAfdianTools = servicePhase === 'ready' && !configured && !redeemEnabled && !buyerVerified();
+        buyerGroup.hidden = (!buyerRequired() && !configured) || hideAfdianTools;
+        const buyerWrap = buyerGroup.closest('details.subscription-tool');
+        if (buyerWrap) buyerWrap.hidden = buyerGroup.hidden;
+        const redeemWrap = pane.querySelector('#subscriptionRedeemGroup')?.closest('details.subscription-tool');
+        if (redeemWrap) redeemWrap.hidden = hideAfdianTools;
         const verified = buyerVerified();
         verifyBuyer.textContent = verified ? '已验证' : buyerState.busy ? '等待浏览器授权…' : '验证爱发电账号';
         verifyBuyer.disabled = verified || buyerState.busy || !configured || !s().account_login_token || deviceManagementPending
@@ -1252,6 +1278,7 @@ window.Subscription = (() => {
     }
     tools.appendChild(toolsDetails); pane.appendChild(tools);
     helpGroup.querySelector('h3')?.remove(); helpGroup.className = 'subscription-tool-content'; toolsDetails.appendChild(helpGroup);
+    refreshBuyerControls();
     return pane;
   }
 
@@ -1294,5 +1321,5 @@ window.Subscription = (() => {
     if (details) details.open = true;
     document.getElementById('subscription_server_url')?.focus();
   }
-  return {render, leave, syncState:()=>syncState(), openLogin, openConnection, openProviderLogin:options=>beginLogin(options.method||'google',options)};
+  return {render, leave, syncState:()=>syncState(), openLogin, openConnection, observeServiceContract, getCachedLoginMethods, openProviderLogin:options=>beginLogin(options.method||'google',options)};
 })();

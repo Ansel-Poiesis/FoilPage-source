@@ -145,7 +145,7 @@ test('card submission is single-flight, trims paste, clears secret, and confirms
     await page.locator('#betaCardCode').fill('  sjbeta_'+'a'.repeat(64)+'  ');await page.locator('#redeemBetaCardBtn').click();
     await page.locator('#betaCardCode').press('Enter');assert.equal(await page.evaluate(()=>__cardCalls.length),1);
     assert(await page.locator('#redeemBetaCardBtn').isDisabled());assert(!await page.locator('#accountSummary').textContent().then(t=>t.includes('∞')));
-    await page.evaluate(()=>__cardReply());await page.waitForFunction(()=>document.querySelector('#betaCardMessage').textContent==='内测权益已启用');
+    await page.evaluate(()=>__cardReply());await page.waitForFunction(()=>document.querySelector('#betaCardMessage').textContent==='卡密已兑换生效');
     assert.match(await page.locator('#accountSummary').textContent(),/∞/);assert.equal(await page.locator('#betaCardCode').inputValue(),'');
     assert.equal(await page.evaluate(()=>__cardCalls[0]),'sjbeta_'+'a'.repeat(64));
     assert.equal(await page.evaluate(()=>Object.values(AppState.settings).some(v=>typeof v==='string'&&v.startsWith('sjbeta_'))),false);
@@ -224,27 +224,26 @@ test('raw card success cannot fabricate infinity, and a departed account cannot 
   }finally{await page.close();}
 });
 
-test('browser wizard has a full-size illustration, stable explicit step selection, native actions only on their step, and accessible zoom',async()=>{
+test('browser single-page checklist exposes both steps without pagination and syncs pairing status',async()=>{
   const page=await open();try{
     await page.evaluate(()=>{__MOCK__.browser_status=()=>({ok:true,running:true,configured:false,extension_dir:'C:\\Programs\\ShengJian\\browser-extension'});});
     await page.locator('[data-page=browser]').click();await page.waitForFunction(()=>document.querySelector('#browserStatus').textContent==='等待浏览器配对');
-    assert.equal(await page.locator('#browserStepTitle').textContent(),'加载扩展');
-    assert(await page.locator('#browserStepImage').evaluate(n=>n.getBoundingClientRect().width>=440));assert(!await page.locator('#pairBrowser').isVisible());
-    await page.locator('#browserNext').click();assert.equal(await page.locator('#browserStepTitle').textContent(),'打开扩展');
-    await page.locator('#browserGuideZoom').click();assert(await page.getByRole('dialog').isVisible());assert(await page.locator('.browser-pairing-large').evaluate(n=>n.getBoundingClientRect().width>=440));
-    await page.keyboard.press('Escape');assert.equal(await page.locator('#browserGuideZoom').evaluate(n=>n===document.activeElement),true);
-    await page.locator('#browserNext').click();assert(await page.locator('#pairBrowser').isVisible());assert(!await page.locator('#extensionDir').isVisible());
+    assert.equal(await page.locator('#browserStep1Title').isVisible(),true);
+    assert.equal(await page.locator('#browserStep2Title').isVisible(),true);
+    assert.equal(await page.locator('#openExtPage').isVisible(),true);
+    assert.equal(await page.locator('#extensionDir').isVisible(),true);
+    assert.equal(await page.locator('#pairBrowser').isVisible(),true);
+    assert.match(await page.locator('#browserHint').textContent(),/连接 FoilPage/);
+    assert.equal(await page.evaluate(()=>__fixtureCalls.includes('begin_browser_pairing')),false);
     await page.evaluate(()=>{__MOCK__.browser_status=()=>({ok:true,running:true,configured:true,extension_dir:'C:\\Programs\\ShengJian\\browser-extension'});});
     await page.locator('#checkBrowser').click();await page.waitForFunction(()=>document.querySelector('#browserStatus').textContent==='浏览器已配对');
     assert.equal(await page.locator('#pairBrowser').textContent(),'重新配对');
-    await page.locator('.browser-install-steps button').nth(0).click();await page.locator('#checkBrowser').click();
-    assert.equal(await page.locator('#browserStepTitle').textContent(),'加载扩展','status updates respect the chosen step');
     assert.equal(await page.evaluate(()=>__fixtureCalls.includes('begin_browser_pairing')),false);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 
-test('all ten themes keep installation, zoom and beta UI readable and bounded at a narrow 560px window',async()=>{
+test('all ten themes keep browser checklist and card redeem UI readable and bounded at a narrow 560px window',async()=>{
   for(const theme of ['dark','paper','dracula','tokyo-night','nord','mocha','gruvbox','rose-pine','latte','nord-light']){
     const page=await open({theme,scale:1.25,nativeChrome:true},{width:560,height:620});try{
       await setStatus(page,{beta_access:beta});await subscription(page);if (!await page.locator('#betaCardDetails').evaluate(n=>n.open)) await page.locator('#betaCardDetails summary').click();
@@ -252,13 +251,12 @@ test('all ten themes keep installation, zoom and beta UI readable and bounded at
       assert(await page.locator('#betaCardCode').evaluate(n=>n.getBoundingClientRect().width>=180));
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       await page.screenshot({path:path.join(shots,`subscription-${theme}-560.png`)});
-      await page.locator('[data-page=browser]').click();await page.locator('.browser-install-steps button').nth(0).click();
-      await page.locator('#browserStepImage').waitFor({state:'visible'});await page.locator('#browserStepImage').evaluate(n=>n.decode());
-      assert(await page.locator('#browserStepImage').evaluate(n=>n.getBoundingClientRect().width>=300));
+      await page.locator('[data-page=browser]').click();
+      await page.locator('#browserChecklist').waitFor({state:'visible'});
+      assert.equal(await page.locator('#openExtPage').isVisible(),true);
+      assert.equal(await page.locator('#pairBrowser').isVisible(),true);
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       await page.screenshot({path:path.join(shots,`browser-${theme}-560.png`)});
-      await page.locator('#browserGuideZoom').click();
-      assert(await page.locator('.modal').evaluate(n=>{const r=n.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight;}));
-      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.keyboard.press('Escape');
       assert.deepEqual(page.errors,[]);
     }finally{await page.close();}
   }
