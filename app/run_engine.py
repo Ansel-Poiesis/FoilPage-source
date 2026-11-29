@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import gc
 import hashlib
 import json
 import os
@@ -39,15 +40,16 @@ from engine.contracts import EngineError, Manifest, TranscriptionResult
 from engine import validate
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=1)
 def _load_model_cached(model: str, device: str, model_dir: str):
-    """Keep loaded models for the lifetime of a worker process."""
+    """Keep only the single active Whisper model in memory inside a worker."""
     return asr.load_whisper_model(model, device, model_dir or None)
 
 
 def clear_model_cache() -> None:
-    """Release cached model references; primarily useful for tests and shutdown."""
+    """Release cached model references and reclaim memory."""
     _load_model_cached.cache_clear()
+    gc.collect()
 
 
 def _transcribe_with_device_fallback(

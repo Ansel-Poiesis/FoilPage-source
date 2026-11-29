@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes
+import hashlib
 import http.client
 import json
 import logging
@@ -31,6 +32,7 @@ from app.controller import AppController
 from app.local_api import LocalApiServer
 from app.client_config import CLIENT_CONFIG_COMPATIBILITY_VERSION
 from app.process_manager import SingleInstance, WorkerProcessManager, worker_command
+from app.resource_guard import ResourceGuard
 from app.tray import TrayController
 from app.task_notifications import TaskNotifications
 from app.native_notifications import APP_NAME, register_identity, show_toast
@@ -115,32 +117,65 @@ WEBVIEW_UI_DIR = _resource_path("app", "webview_ui")
 PUSH_INTERVAL_SECONDS = 2.0
 
 
+def _instance_event_names(base_dir: Path) -> tuple[str, str]:
+    """Per-data-dir Windows Named Events for waking/showing a deep-curbed instance."""
+    token = hashlib.sha256(str(base_dir.expanduser().resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+    return f"Local\\FoilPageShow-{token}", f"Local\\FoilPageWake-{token}"
+
+
+def _signal_named_event(name: str) -> bool:
+    if os.name != "nt" or not name:
+        return False
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenEventW.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+        kernel.OpenEventW.restype = ctypes.wintypes.HANDLE
+        kernel.SetEvent.argtypes = [ctypes.wintypes.HANDLE]
+        kernel.SetEvent.restype = ctypes.wintypes.BOOL
+        kernel.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        kernel.CloseHandle.restype = ctypes.wintypes.BOOL
+        EVENT_MODIFY_STATE = 0x0002
+        handle = kernel.OpenEventW(EVENT_MODIFY_STATE, False, name)
+        if not handle:
+            return False
+        try:
+            return bool(kernel.SetEvent(handle))
+        finally:
+            kernel.CloseHandle(handle)
+    except Exception:
+        return False
+
+
 def _activate_running_instance(data_dir: str | None, *, show: bool) -> bool:
-    if not show:
-        return True
     store = SettingsStore(base_dir=data_dir) if data_dir else SettingsStore()
+    show_event, wake_event = _instance_event_names(store.base_dir)
+    if not show:
+        _signal_named_event(wake_event)
+        return True
     settings = store.load()
     token = settings.get("local_api_token", "")
-    if not token:
-        return False
-    connection = http.client.HTTPConnection(
-        "127.0.0.1", int(settings.get("local_api_port", 18765)), timeout=2,
-    )
-    try:
-        connection.request(
-            "POST", "/v1/show", body=b"{}",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+    if token:
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", int(settings.get("local_api_port", 18765)), timeout=2,
         )
-        response = connection.getresponse()
-        data = json.loads(response.read().decode("utf-8") or "{}")
-        return response.status == 200 and data.get("shown") is True
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    finally:
-        connection.close()
+        try:
+            connection.request(
+                "POST", "/v1/show", body=b"{}",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            response = connection.getresponse()
+            data = json.loads(response.read().decode("utf-8") or "{}")
+            if response.status == 200 and data.get("shown") is True:
+                return True
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        finally:
+            connection.close()
+    # Deep-curbed instances stop LocalApiServer; wake + show via Named Event.
+    return _signal_named_event(show_event)
 
 
 class WebDesktopApp:
@@ -165,6 +200,9 @@ class WebDesktopApp:
         self._closed = False
         self._close_lock = threading.RLock()
         self._window = None
+        self._window_hidden = bool(initially_hidden)
+        self._instance_event_stop = threading.Event()
+        self._instance_event_handles: list[int] = []
         self._launch_context = {"mode": "background" if initially_hidden else "manual", "sequence": 0}
         self._resize_callback = None
         self._native_drag = None
@@ -212,6 +250,25 @@ class WebDesktopApp:
         )
         self._notifications = TaskNotifications(self._notify_bubble, beep=self._notify_beep)
         self._notifications.update(self.bridge.get_notification_tasks())
+        self.resource_guard = ResourceGuard(
+            settings_provider=lambda: self.controller.settings,
+            busy_probe=self._resource_busy_probe,
+            pending_transcription_probe=self.controller.has_pending_transcription,
+            worker_running_probe=lambda: bool(self.worker.running),
+            stop_worker=self._stop_worker_for_curb,
+            start_worker=self.worker.start,
+            local_api_running_probe=lambda: bool(self.local_api is not None and self.local_api.running),
+            stop_local_api=self._stop_local_api_for_curb,
+            start_local_api=self._start_local_api_for_curb,
+            set_download_standby=self._set_download_standby,
+            media_preview_running_probe=self.bridge.media_preview_running,
+            close_media_preview=self.bridge.close_media_preview,
+            reclaim_memory=self._reclaim_all_memory,
+            suspend_hidden_webview=self._suspend_hidden_webview,
+            restore_blocked_probe=lambda: self.bridge._restore_entry_error() is not None,
+        )
+        self.bridge.set_resource_guard(self.resource_guard)
+        self.controller.set_work_enqueued_callback(self.resource_guard.on_work_enqueued)
 
         # Dedicated caption surface; controls are outside the drag region.
         webview.settings["DRAG_REGION_SELECTOR"] = ".window-drag-fallback"
@@ -267,12 +324,177 @@ class WebDesktopApp:
                 show=self._show_from_api,
                 quit_app=self._request_quit,
                 version=APP_VERSION,
+                curb_resources=self._curb_from_tray,
+                wake_services=self._wake_from_tray,
             )
             if tray.start():
                 self.tray = tray
             log.info("tray started=%s", self.tray is not None)
 
     # ------------------------------------------------------------ lifecycle
+    def _resource_busy_probe(self) -> tuple[bool, list[str]]:
+        reasons: list[str] = []
+        if self.controller.has_pending_transcription():
+            reasons.append("transcription")
+        if self.controller.has_active_downloads():
+            reasons.append("download")
+        if self.bridge._has_active_postprocessing():
+            reasons.append("postprocess")
+        if self.bridge._model_download.get("name"):
+            reasons.append("model_download")
+        scan_status = getattr(self.controller, "video_catalog", None)
+        if scan_status is not None and callable(getattr(scan_status, "status", None)):
+            try:
+                if scan_status.status().get("running"):
+                    reasons.append("video_scan")
+            except Exception:
+                pass
+        api = self.local_api
+        if api is not None and getattr(api, "pairing_active", False):
+            reasons.append("browser_pairing")
+        return bool(reasons), reasons
+
+    def _stop_worker_for_curb(self) -> None:
+        timeout = 8
+        try:
+            timeout = max(1, int(self.controller.settings.get("worker_stop_timeout", 8)))
+        except Exception:
+            pass
+        self.worker.stop(timeout=timeout)
+
+    def _stop_local_api_for_curb(self) -> None:
+        api = self.local_api
+        if api is not None and api.running:
+            api.stop(timeout=2)
+
+    def _start_local_api_for_curb(self) -> bool:
+        if self.demo or not self.controller.settings.get("local_api_enabled", True):
+            return False
+        if self.local_api is not None:
+            if not self.local_api.running:
+                self.local_api.start()
+            return bool(self.local_api.running)
+        try:
+            self.local_api = LocalApiServer(
+                self.controller,
+                show_callback=self._show_from_api,
+                quit_callback=self._quit,
+                desktop_login_callback=self.bridge._web_login_proof,
+                agent_operations=self.bridge.agent_operations_facade(),
+                app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
+            )
+            self.local_api.start()
+            return bool(self.local_api.running)
+        except OSError:
+            log.exception("资源收束恢复本地 API 失败")
+            self.local_api = None
+            return False
+
+    def _set_download_standby(self, enabled: bool) -> None:
+        api = self.local_api
+        coordinator = getattr(api, "coordinator", None) if api is not None else None
+        if coordinator is not None and callable(getattr(coordinator, "set_standby", None)):
+            coordinator.set_standby(enabled)
+
+    def _reclaim_all_memory(self) -> None:
+        if hasattr(self.controller, "reclaim_memory"):
+            self.controller.reclaim_memory()
+        if hasattr(self.bridge, "reclaim_postprocess_memory"):
+            self.bridge.reclaim_postprocess_memory()
+
+    def _suspend_hidden_webview(self) -> bool:
+        """Best-effort WebView2 TrySuspendAsync while hidden in tray on Windows."""
+        if os.name != "nt" or not getattr(self, "_window_hidden", False):
+            return False
+        window = self._window
+        native = getattr(window, "native", None) if window is not None else None
+        webview_ctrl = getattr(native, "webview", None) if native is not None else None
+        if native is None or webview_ctrl is None:
+            return False
+        try:
+            import System.Windows.Forms as WinForms
+
+            def _try_suspend() -> None:
+                try:
+                    core = getattr(webview_ctrl, "CoreWebView2", None)
+                    if core is not None and hasattr(core, "TrySuspendAsync"):
+                        core.TrySuspendAsync()
+                except Exception:
+                    pass
+
+            if callable(getattr(native, "BeginInvoke", None)):
+                native.BeginInvoke(WinForms.MethodInvoker(_try_suspend))
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _curb_from_tray(self) -> None:
+        guard = getattr(self, "resource_guard", None)
+        if guard is None:
+            return
+        result = guard.curb_now()
+        msg = str(result.get("message") or "已收束本地服务与内存占用")
+        self._notify_bubble("FoilPage 资源收束", msg)
+
+    def _wake_from_tray(self) -> None:
+        guard = getattr(self, "resource_guard", None)
+        if guard is None:
+            return
+        result = guard.wake(start_worker=True, reason="manual")
+        msg = str(result.get("message") or "本地服务已恢复待命")
+        self._notify_bubble("FoilPage 本地服务", msg)
+
+    def _start_instance_event_watcher(self) -> None:
+        """Watch Windows Named Events so desktop/protocol relaunches wake deep-curbed instances."""
+        if os.name != "nt" or self.demo:
+            return
+        show_name, wake_name = _instance_event_names(self.settings_store.base_dir)
+
+        def _watch() -> None:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateEventW.argtypes = [
+                ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR,
+            ]
+            kernel.CreateEventW.restype = ctypes.wintypes.HANDLE
+            kernel.WaitForMultipleObjects.argtypes = [
+                ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.wintypes.HANDLE),
+                ctypes.wintypes.BOOL, ctypes.wintypes.DWORD,
+            ]
+            kernel.WaitForMultipleObjects.restype = ctypes.wintypes.DWORD
+            kernel.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+            kernel.CloseHandle.restype = ctypes.wintypes.BOOL
+            # Auto-reset events (bManualReset=False) for show and wake; manual-reset for stop.
+            h_show = kernel.CreateEventW(None, False, False, show_name)
+            h_wake = kernel.CreateEventW(None, False, False, wake_name)
+            h_stop = kernel.CreateEventW(None, True, False, None)
+            if not (h_show and h_wake and h_stop):
+                for h in (h_show, h_wake, h_stop):
+                    if h:
+                        kernel.CloseHandle(h)
+                return
+            self._instance_event_handles = [int(h_stop)]
+            handles = (ctypes.wintypes.HANDLE * 3)(h_stop, h_show, h_wake)
+            try:
+                while not self._instance_event_stop.is_set() and not self._closed:
+                    result = kernel.WaitForMultipleObjects(3, handles, False, 0xFFFFFFFF)
+                    if result == 0:  # stop
+                        break
+                    if result == 1:  # show
+                        self._show_from_api()
+                    elif result == 2:  # wake background local services
+                        guard = getattr(self, "resource_guard", None)
+                        if guard is not None:
+                            guard.on_window_shown()
+                    else:
+                        break
+            finally:
+                self._instance_event_handles = []
+                for h in (h_show, h_wake, h_stop):
+                    kernel.CloseHandle(h)
+
+        threading.Thread(target=_watch, name="shengjian-instance-events", daemon=True).start()
+
     def _worker_log_line(self, line: str) -> None:
         """Worker 子进程 stdout 落盘（logs/worker.log 随 desktop.log 轮转）。"""
         logging.getLogger("shengjian.worker").info("%s", line)
@@ -285,6 +507,7 @@ class WebDesktopApp:
         threading.Thread(target=self._launch_push_timer_later, daemon=True).start()
         self._notification_thread = threading.Thread(target=self._notification_loop, daemon=True)
         self._notification_thread.start()
+        self._start_instance_event_watcher()
         threading.Thread(target=self._ci_runner_wakeup_once, daemon=True).start()
         log.info("webview.start entering")
         storage_path = None
@@ -390,12 +613,16 @@ class WebDesktopApp:
         def loop() -> None:
             if self._closed:
                 return
+            hidden = bool(getattr(self, "_window_hidden", False))
+            guard = getattr(self, "resource_guard", None)
             try:
-                events, self._notification_events = self._notification_events, []
-                self.bridge.push_state(events)
+                if not hidden:
+                    events, self._notification_events = self._notification_events, []
+                    self.bridge.push_state(events)
             finally:
                 if not self._closed:
-                    self._push_timer = threading.Timer(PUSH_INTERVAL_SECONDS, loop)
+                    interval = 5.0 if (hidden or (guard is not None and guard.is_curbed)) else PUSH_INTERVAL_SECONDS
+                    self._push_timer = threading.Timer(interval, loop)
                     self._push_timer.daemon = True
                     self._push_timer.start()
 
@@ -441,7 +668,16 @@ class WebDesktopApp:
         # 刷屏 234 次堆栈。库级瞬时故障改为指数退避（1s→30s，恢复即复位）；
         # 首次错误附带一行磁盘剩余/库体积诊断，用于区分真满与瞬时锁/配额。
         db_error_delay = 1.0
-        while not self._notification_stop.wait(1.0):
+        guard = getattr(self, "resource_guard", None)
+        while not self._notification_stop.is_set():
+            wait_seconds = 10.0 if (guard is not None and guard.is_curbed) else 1.0
+            if guard is not None:
+                guard.wake_event.wait(wait_seconds)
+                guard.wake_event.clear()
+                if self._notification_stop.is_set():
+                    return
+            elif self._notification_stop.wait(wait_seconds):
+                return
             try:
                 # Serialize database reads with shutdown; the last poll must
                 # finish before controller.close releases its connections.
@@ -457,6 +693,8 @@ class WebDesktopApp:
                     with self.controller.media_action_lock:
                         self.controller.failed_task_retention.run_if_due(self.controller.settings)
                     self._plan_expiry_notice_once()
+                    if guard is not None:
+                        guard.tick()
                 self._notification_events.extend(events)
                 self._notification_events[:] = self._notification_events[-10:]
                 db_error_delay = 1.0
@@ -496,7 +734,8 @@ class WebDesktopApp:
         ):
             try:
                 self._window.hide()
-                self._notify_bubble("FoilPage 仍在运行", "任务会在后台继续。右键托盘图标可退出 FoilPage。")
+                self._window_hidden = True
+                self._notify_bubble("FoilPage 仍在运行", "任务会在后台继续。右键托盘图标可退出或收束占用。")
             except Exception:
                 return None
             return False
@@ -506,9 +745,13 @@ class WebDesktopApp:
         self._close()
 
     def _show_from_api(self, page: str = "") -> None:
+        guard = getattr(self, "resource_guard", None)
+        if guard is not None:
+            guard.on_window_shown()
         window = self._window
         if window is None:
             return
+        self._window_hidden = False
         if not page:
             page = "workbench" if self.controller.settings.get("setup_completed") is True else "setup"
         if page in {"setup", "workbench"}:
@@ -518,6 +761,14 @@ class WebDesktopApp:
             window.restore()
         except Exception:
             pass
+        if not self._closed:
+            def _push_after_show() -> None:
+                try:
+                    events, self._notification_events = self._notification_events, []
+                    self.bridge.push_state(events)
+                except Exception:
+                    pass
+            threading.Thread(target=_push_after_show, name="shengjian-show-push", daemon=True).start()
         # 插件唤起时可直达指定页（如浏览器连接页）；页面键白名单防注入。
         if page in {"setup", "subscription", "workbench", "videos", "library", "browser", "links", "import", "settings"}:
             def _navigate() -> None:
@@ -641,6 +892,20 @@ class WebDesktopApp:
         stop = getattr(self, "_notification_stop", None)
         if stop is not None:
             stop.set()
+        guard = getattr(self, "resource_guard", None)
+        if guard is not None:
+            guard.wake_event.set()
+        inst_stop = getattr(self, "_instance_event_stop", None)
+        if inst_stop is not None:
+            inst_stop.set()
+        for raw_handle in list(getattr(self, "_instance_event_handles", ())):
+            try:
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.SetEvent.argtypes = [ctypes.wintypes.HANDLE]
+                kernel.SetEvent.restype = ctypes.wintypes.BOOL
+                kernel.SetEvent(ctypes.wintypes.HANDLE(raw_handle))
+            except Exception:
+                pass
         notification_thread = getattr(self, "_notification_thread", None)
         if notification_thread is not None and notification_thread is not threading.current_thread():
             notification_thread.join(timeout=3)

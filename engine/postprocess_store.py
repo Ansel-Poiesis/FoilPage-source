@@ -66,7 +66,7 @@ class PostprocessStore:
                 "SELECT run_id,kind,subject,status,state_json FROM postprocess_runs"
             ):
                 state = json.loads(payload)
-                if (not isinstance(state, dict) or kind not in {"translation", "batch"}
+                if (not isinstance(state, dict) or kind not in {"translation", "batch", "distill"}
                         or not isinstance(run_id, str) or len(run_id) != 24
                         or any(char not in "0123456789abcdef" for char in run_id)
                         or not isinstance(subject, str) or status not in {"running", "done", "failed"}
@@ -75,14 +75,14 @@ class PostprocessStore:
                         or state["running"] != (status == "running")):
                     raise ValueError("invalid receipt state")
                 for key in ("task_id", "direction", "source_revision", "source_tab", "prompt_version",
-                            "error", "message", "code", "lang"):
+                            "error", "message", "code", "lang", "mode", "profile"):
                     if key in state and not isinstance(state[key], str):
                         raise ValueError("invalid receipt text")
                 for key in ("task_ids", "processed_ids", "failed_ids", "errors"):
                     if key in state and (not isinstance(state[key], list)
                                          or any(not isinstance(value, str) for value in state[key])):
                         raise ValueError("invalid receipt list")
-                for key in ("done", "failed", "skipped"):
+                for key in ("done", "failed", "skipped", "target_chars"):
                     if key in state and (type(state[key]) is not int or state[key] < 0):
                         raise ValueError("invalid receipt count")
         except (ValueError, TypeError, sqlite3.DatabaseError) as exc:

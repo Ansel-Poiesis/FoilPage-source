@@ -427,7 +427,15 @@ window.I18n = (() => {
     '提示词':'Prompt','自定义提示词':'Custom prompt','提示词配置':'Prompt profiles',
     '转写提示词':'Transcription prompts','初始提示词':'Initial prompt','热词':'Hotwords',
     '服务连接':'Service connection','管理与帮助':'Manage & help','积分':'Credits','余额':'Balance',
-    '购买积分':'Buy credits','内测卡':'Beta card','兑换':'Redeem','订单':'Orders','设备管理':'Devices',
+    '购买积分':'Buy credits','卡密兑换':'Redeem card','卡密已生效':'Card active','内测卡':'Redeem card','兑换':'Redeem','订单':'Orders','设备管理':'Devices',
+    '联系与支持':'Contact & support','重新打开浏览器':'Reopen browser','重试连接':'Retry connection','退出登录':'Sign out',
+    '以游客模式继续（仅本地）':'Continue as guest (local only)',
+    '登录可使用云端 AI 整理与积分；仅使用本地转写、链接下载或自带密钥，可直接以游客模式使用。':'Sign in for hosted cloud editing and credits, or continue as a guest for local transcription, downloads, and BYOK.',
+    '批量管理':'Batch select','完成批量管理':'Done','全选当前':'Select all','取消全选':'Deselect all','批量转写':'Batch transcribe','批量删除':'Batch delete',
+    '复制纯文本（去格式）':'Copy plain text','批量导出文稿 (.zip)…':'Export documents (.zip)…','批量导出文稿':'Export documents','选择保存位置':'Choose save location',
+    '下载并安装':'Download & install','前往发行页':'Open release page','键盘快捷键':'Keyboard shortcuts','查看快捷键':'View shortcuts','随时按 ? 键也可唤起速查表':'Press ? anytime to open this reference',
+    '清理全部失效记录':'Clear all missing records','重新定位文件…':'Locate file…','用系统播放器打开':'Open in system player','复制文件路径':'Copy file path','复制原视频链接':'Copy video link','打开原视频网页':'Open source page',
+    '打开扩展页并复制路径':'Open extensions & copy path','连接 FoilPage':'Connect FoilPage','重新配对':'Re-pair','首次安装与后续更新':'First install & updates',
     '标准版':'Standard','专业版':'Pro','月付':'30 days','年付':'360 days','本地使用':'Local processing',
     '安装浏览器扩展':'Install browser extension','浏览器扩展':'Browser extension',
     '打开扩展目录':'Open extension folder','允许连接':'Allow connection','已配对':'Paired',
@@ -449,6 +457,7 @@ window.I18n = (() => {
     '翻译已完成，译文文件不可用':'Translation finished, but the translation file is unavailable.',
     '首选阅读方式':'Preferred display mode','翻译已开始，完成后可在文稿中查看':'Translation started. View it from the document when complete.',
     '编辑 Markdown':'Edit Markdown','导出 Markdown':'Export Markdown','原文件':'Source file',
+    '精简稿':'Distilled','AI 提炼/改写':'AI Distill / Rewrite','AI 提炼 / 按字数改写…':'AI Distill / Rewrite…','复制精简稿':'Copy distilled draft','查看精简稿':'View distilled draft','精简稿已生成':'Distilled draft ready','精华速读':'Key Takeaways',
     '删除当前文本':'Delete this document','打开 Markdown 文件位置':'Open document folder',
     '展开侧栏':'Expand sidebar','收起侧栏':'Collapse sidebar','帮助':'Help','下一步':'Next',
     '上一步':'Previous','完成':'Finish','跳过':'Skip','重新开始':'Start over',
@@ -538,6 +547,48 @@ window.I18n = (() => {
     '首次选择「加载已解压的扩展」，加载下方固定目录；以后保留此路径。':'Choose Load unpacked and select the folder below. Keep this folder for future updates.',
     '以后随桌面升级更新扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请刷新。':'Desktop updates replace the extension files. The extension reloads when idle, after tasks finish and its popup closes. Refresh open video pages.',
     '若版本仍不一致，请重新加载本页目录并配对。':'If the versions still differ, reload the extension from this folder and pair again.',
+    '本地服务与资源收束':'Local services & resource curbing',
+    '当前状态':'Current status',
+    '正常待命':'Active standby',
+    '限时运行中':'Timed window active',
+    '等待任务结束后收束':'Will curb after active tasks finish',
+    '已收束占用':'Resources curbed',
+    '已深度收束':'Deeply curbed',
+    '立即收束':'Curb now',
+    '恢复服务':'Wake services',
+    '闲置自动收束':'Auto-curb when idle',
+    '无活跃下载或转写超过该时长后自动释放本地占用':'Release local memory and services after being idle for this duration',
+    '不自动收束':'Off',
+    '5 分钟':'5 min',
+    '10 分钟':'10 min',
+    '15 分钟':'15 min',
+    '15 分钟（推荐）':'15 min (recommended)',
+    '30 分钟':'30 min',
+    '60 分钟':'60 min',
+    '2 小时':'2 hours',
+    '收束范围':'Curb scope',
+    '标准收束释放 Worker 内存/显存并保留扩展连接；深度收束一并暂停本地 API 服务':'Standard frees Worker memory/VRAM and keeps the browser API ready; Deep also pauses the local API',
+    '标准（保留扩展 API）':'Standard (keep browser API)',
+    '深度（暂停本地 API）':'Deep (also pause local API)',
+    '限时保持活跃':'Timed active window',
+    '开启后在指定时间内保持服务活跃，到时自动收束（不中断进行中的任务）':'Keep local services active for a set time, then curb automatically without interrupting active tasks',
+    '取消限时':'Cancel timer',
+    '自动收束已关闭（可在下方开启闲置收束或临时限时）':'Auto-curb is off (enable idle curbing or a timed window below)',
+    '当前有进行中的任务，完成后将自动释放本地服务与占用':'Active tasks are running; local services will curb once they finish',
+    '当前有进行中的任务，将在完成后自动收束本地服务与占用':'Active tasks are running; local services will curb once they finish',
+    'Worker 与预览服务已休眠释放内存/显存，新转写任务会自动唤醒':'Worker and media preview are sleeping to free memory/VRAM; new transcriptions wake automatically',
+    'Worker、预览服务与本地 API 已暂停；打开窗口或点击恢复即可重新启用':'Worker, media preview and local API are paused; reopen the window or wake services to resume',
+    '已收束占用：Worker 与预览服务已休眠并回收内存，有新转写时会自动唤醒':'Resources curbed: Worker and preview are sleeping and will wake for new transcriptions',
+    '已深度收束：Worker 与本地 API 已暂停并释放内存，打开窗口或点击恢复即可重新启用':'Deeply curbed: Worker and local API paused; reopen the window or wake services to resume',
+    '已收束本地服务与占用':'Local services and resource usage curbed',
+    '本地服务已恢复正常待命':'Local services resumed',
+    '已取消限时收束':'Timed window cancelled',
+    '收束操作失败':'Failed to curb resources',
+    '恢复服务失败':'Failed to wake local services',
+    '限时设置失败':'Failed to set timed window',
+    '取消限时失败':'Failed to cancel timed window',
+    'Worker 已休眠':'Worker sleeping',
+    '已释放内存/显存，有新转写自动唤醒':'Memory/VRAM released; wakes on new transcription',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
@@ -563,6 +614,23 @@ window.I18n = (() => {
     if(tags)return 'Tags: '+tags[1];
     const missingVideos=trimmed.match(/^(\d+) 个位置待恢复$/);
     if(missingVideos)return `${missingVideos[1]} ${missingVideos[1]==='1'?'missing file':'missing files'}`;
+    const idleCurbSummary=trimmed.match(/^空闲 (\d+) 分钟后自动收束$/);
+    if(idleCurbSummary)return `Auto-curb after ${idleCurbSummary[1]} min idle`;
+    const busyIdleSummary=trimmed.match(/^任务运行中；全部空闲 (\d+) 分钟后自动收束$/);
+    if(busyIdleSummary)return `Tasks running; auto-curb after ${busyIdleSummary[1]} min idle`;
+    const windowSummary=trimmed.match(/^约 (.+) 后自动收束本地服务与占用$/);
+    if(windowSummary){
+      const dur=windowSummary[1]
+        .replace(/^不足 1 分钟$/,'under 1 min')
+        .replace(/^(\d+) 小时 (\d+) 分钟$/,'$1 hr $2 min')
+        .replace(/^(\d+) 小时$/,'$1 hr')
+        .replace(/^(\d+) 分钟$/,'$1 min');
+      return `Auto-curbing local services in ~${dur}`;
+    }
+    const windowArmed=trimmed.match(/^已开启限时运行：将在 (\d+) 分钟后自动收束本地服务与占用$/);
+    if(windowArmed)return `Timed window set: local services will curb in ${windowArmed[1]} min`;
+    const customMinutes=trimmed.match(/^(\d+) 分钟$/);
+    if(customMinutes)return `${customMinutes[1]} min`;
     return text;
   }
   function translate(root=document.body) {

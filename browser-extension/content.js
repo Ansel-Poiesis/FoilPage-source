@@ -6,7 +6,7 @@
   if (window.top !== window) return;
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.7";
+  const EXTENSION_VERSION = "0.1.8";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -1379,8 +1379,29 @@
     return control;
   }
 
-  // 已判死容器（放置后不可见）在本页内不再尝试，直到 DOM 更换。
-  const rejectedContainers = new WeakSet();
+  // 已判不可见的容器只做短冷却（而非本页永久黑名单）：滑动切视频动画或
+  // 控件栏淡出造成的瞬时不可见不再锁死整页，切换视频或冷却到期自动复检。
+  const CONTAINER_REJECT_TTL_MS = 4000;
+  const rejectedContainers = new WeakMap();
+
+  function isContainerRejected(element, videoId = "") {
+    if (!element) return false;
+    const entry = rejectedContainers.get(element);
+    if (!entry) return false;
+    if (Date.now() >= entry.until || (videoId && entry.videoId && entry.videoId !== videoId)) {
+      rejectedContainers.delete(element);
+      return false;
+    }
+    return true;
+  }
+
+  function rejectContainer(element, videoId = "", ttlMs = CONTAINER_REJECT_TTL_MS) {
+    if (!element) return;
+    rejectedContainers.set(element, {
+      until: Date.now() + Math.max(200, Number(ttlMs) || CONTAINER_REJECT_TTL_MS),
+      videoId: String(videoId || ""),
+    });
+  }
 
   function playerControlTarget() {
     const active = activeVideo();
@@ -1389,15 +1410,15 @@
     const player = video?.closest(".xgplayer")
       || video?.closest("[class*='xgplayer']") || root;
     const grids = Array.from(player?.querySelectorAll?.(".xg-right-grid") || document.querySelectorAll(".xg-right-grid"));
-    const grid = grids.find(item => !rejectedContainers.has(item) && isVisible(item));
+    const grid = grids.find(item => !isContainerRejected(item, active.videoId) && isVisible(item));
     if (grid) return { container: grid, anchor: grid.querySelector("xg-icon.xgplayer-autoplay-setting"), floating: false };
     const host = player || video?.parentElement || root;
-    if (host && !rejectedContainers.has(host)) return { container: host, anchor: null, floating: true };
+    if (host && !isContainerRejected(host, active.videoId)) return { container: host, anchor: null, floating: true };
     // 先生 2026-10-19：视频页绝不能没有入口——结构识别失败（如长视频页
     // 无 feed-active-video 容器）时退到页面级浮动按钮，而不是把按钮移除。
     // 先生 2026-11-19：兜底扩大到信息流——只要已识别到目标视频（含滑动的
-    // 个别结构异常卡片），一律给页面级入口，绝不让按钮凭空消失。
-    if (activeVideo().videoId || location.pathname.match(/\/(?:video|share\/video)\/\d{10,24}/)
+    // 个别结构异常卡片或可见播放中的 <video>），一律给页面级入口，绝不让按钮凭空消失。
+    if (active.videoId || Boolean(video) || location.pathname.match(/\/(?:video|share\/video)\/\d{10,24}/)
         || (location.search || "").includes("modal_id=")) {
       return { container: document.body, anchor: null, floating: true };
     }
@@ -1468,8 +1489,28 @@
     return false;
   }
 
+  function hasExplicitAdBadge(root) {
+    if (!root?.querySelectorAll) return false;
+    for (const element of root.querySelectorAll("span, div, i, p")) {
+      if (!element.childElementCount && (element.textContent || "").trim() === "广告") return true;
+    }
+    return false;
+  }
+
+  function isFiniteVodVideo(active) {
+    if (!active?.videoId) return false;
+    const video = active.root?.querySelector?.("video");
+    return Boolean(video && Number.isFinite(video.duration) && video.duration > 0);
+  }
+
   function shouldHideControls(active = activeVideo()) {
     if (isLiveRoomLocation()) return true;
+    // 常规视频详情页（/video/ 或 /share/video/）永远是点播视频，不因作者
+    // 头像带「直播中」角标或商品橱窗链接而误藏按钮。
+    if (/^\/(?:video|share\/video)\/\d{10,24}/.test(String(location.pathname || ""))) return false;
+    // 信息流中有明确视频 ID 且播放器时长为有限值的常规点播视频（除非带
+    // 明确「广告」角标），不因作者开播头像或带货链接误判为直播间。
+    if (isFiniteVodVideo(active) && !hasExplicitAdBadge(active.root)) return false;
     if (rootSignalsLiveOrAd(active.root)) return true;
     // 只在明确的直播/广告信号上隐藏。曾试过「识别不出视频 id 也隐藏」，
     // 实机上抖音改版会让 feed 容器检测短暂失效，把普通视频的按钮一起
@@ -1585,7 +1626,7 @@
       const rect = download.getBoundingClientRect();
       if (rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.top < window.innerHeight) return;
     } catch { /* 校验失败按不可见处理 */ }
-    rejectedContainers.add(container);
+    rejectContainer(container, activeVideo().videoId);
     reportControlsHiddenOnce("invisible_container");
     download.remove();
     transcribe.remove();
@@ -1612,6 +1653,13 @@
     const root = document.querySelector('.shengjian-feedback-host')?.shadowRoot;
     if (root?.querySelector('.card.show')) positionFeedbackCard(root);
   }, { passive: true });
+  window.addEventListener?.("popstate", queueSync, { passive: true });
+  window.addEventListener?.("hashchange", queueSync, { passive: true });
+  document.addEventListener?.("visibilitychange", () => {
+    if (!document.hidden) queueSync();
+  }, { passive: true });
+  document.addEventListener?.("loadedmetadata", queueSync, true);
+  document.addEventListener?.("playing", queueSync, true);
   window.addEventListener("message", acceptMainWorldCapture);
   setInterval(queueSync, 1200);
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -1834,5 +1882,9 @@
     isLiveRoomLocation,
     rootSignalsLiveOrAd,
     shouldHideControls,
+    playerControlTarget,
+    isContainerRejected,
+    rejectContainer,
+    verifyControlsVisible,
   };
 })();

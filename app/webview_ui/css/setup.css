@@ -85,6 +85,14 @@
   letter-spacing: -0.02em;
   line-height: 1.35;
 }
+.setup-account-sub {
+  margin: 8px auto 0;
+  max-width: 44ch;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.setup-account-sub[hidden] { display: none; }
 .setup-status { font-size: 13px; color: var(--muted); line-height: 1.6; margin-top: 8px; }
 .setup-status:empty { display: none; }
 
@@ -184,9 +192,11 @@
 .setup-workbench-link { border: 0; background: transparent; color: var(--muted); padding: 8px 4px; font-size: 12.5px; cursor: pointer; }
 .setup-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
-.desktop-login-confirm { text-align: center; display: grid; gap: 20px; padding: 20px 0; }
+.desktop-login-confirm { text-align: center; display: grid; gap: 14px; padding: 18px 0 8px; }
 .desktop-login-confirm h2 { font-size: 18px; margin: 0; }
+.desktop-login-confirm .modal-note { max-width: 42ch; margin: 0 auto; }
 .desktop-login-confirm strong { font-size: 36px; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; padding: 20px; border-radius: var(--radius-panel); background: var(--bg); border: 1px solid var(--border); }
+.auth-retry-btn { align-self: center; margin-top: 2px; }
 
 @keyframes setup-arrive { from { opacity: 0.6; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 

@@ -26,7 +26,7 @@ async function fetchWithTimeout(url, options = {}) {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
     if (error?.name === "AbortError") {
-      throw new LocalApiError("本地服务响应超时，请确认 FoilPage 正在运行后重试", {
+      throw new LocalApiError("FoilPage 响应超时，请切回桌面端确认程序未卡住后再试", {
         code: "local_api_timeout", detail: error?.name || "AbortError",
       });
     }
@@ -51,14 +51,14 @@ export async function health() {
     response = await fetchWithTimeout(`${API_BASE}/health`, { cache: "no-store" });
   } catch (error) {
     if (error instanceof LocalApiError) throw error;
-    throw new LocalApiError("请先打开 FoilPage 桌面端", {
+    throw new LocalApiError("未检测到运行中的 FoilPage，请先打开电脑上的 FoilPage 应用", {
       code: "local_api_unavailable", detail: error?.name || "NetworkError",
     });
   }
-  if (!response.ok) throw new Error("本地服务不可用");
+  if (!response.ok) throw new Error("FoilPage 本地服务暂不可用，请重启桌面端后重试");
   const data = await response.json().catch(() => ({}));
   if (data.service !== "VideoToArticle" || data.api_version !== "1") {
-    throw new Error("FoilPage 本地服务未启动");
+    throw new Error("未检测到 FoilPage 本地服务，请打开或重启电脑上的 FoilPage");
   }
   return data;
 }
@@ -74,16 +74,16 @@ export async function pair() {
     });
   } catch (error) {
     if (error instanceof LocalApiError) throw error;
-    throw new LocalApiError("请先打开 FoilPage 桌面端", {
+    throw new LocalApiError("未检测到运行中的 FoilPage，请先打开电脑上的 FoilPage 应用", {
       code: "local_api_unavailable", detail: error?.name || "NetworkError",
     });
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new LocalApiError(data?.error?.message || `连接失败 ${response.status}`, {
+  if (!response.ok) throw new LocalApiError(data?.error?.message || `配对未成功（状态 ${response.status}），请在桌面端允许连接后重试`, {
     code: data?.error?.code, status: response.status, retryable: data?.error?.retryable,
   });
   if (typeof data.token !== "string" || data.token.length < 32) {
-    throw new Error("FoilPage 返回了无效连接凭据");
+    throw new Error("配对凭据异常，请在 FoilPage「浏览器」页点击「重新配对」后再试");
   }
   await setToken(data.token);
   return data;
@@ -104,16 +104,16 @@ export async function setup() {
     });
   } catch (error) {
     if (error instanceof LocalApiError) throw error;
-    throw new LocalApiError("请先启动一次 FoilPage 桌面端", {
+    throw new LocalApiError("请先打开电脑上的 FoilPage 应用，再回来完成连接", {
       code: "local_api_unavailable", detail: error?.name || "NetworkError",
     });
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new LocalApiError(data?.error?.message || `配置失败 ${response.status}`, {
+  if (!response.ok) throw new LocalApiError(data?.error?.message || `连接配置未完成（状态 ${response.status}）`, {
     code: data?.error?.code, status: response.status, retryable: data?.error?.retryable,
   });
   if (typeof data.token !== "string" || data.token.length < 32) {
-    throw new Error("FoilPage 返回了无效连接凭据");
+    throw new Error("配对凭据异常，请在 FoilPage「浏览器」页点击「重新配对」后再试");
   }
   await setToken(data.token);
   return data;

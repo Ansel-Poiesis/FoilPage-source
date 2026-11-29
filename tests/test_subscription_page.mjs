@@ -1230,13 +1230,12 @@ test('logout clears email, code and binding intent before the next login',async(
   } finally {await page.close();}
 });
 
-test('test channel annual placeholder cannot change confirmed monthly price, credits or checkout',async()=>{
+test('public subscription view never renders test-channel annual dropdowns',async()=>{
   const page=await open({releaseChannel:'test',paymentServer:'https://pay.example.com',serviceReady:true,publicCatalog:[catalog('standard',[offer(1,'19.80',{credits:500}),offer(12,'190.08',{credits:6000})])]});
   try{await openSubscription(page);const standard=page.locator('.plan-card').nth(1);
-    assert.equal(await standard.locator('.plan-period').inputValue(),'month');assert.equal(await standard.locator('option[value=year]').isDisabled(),true);
-    assert.equal(await standard.locator('option[value=year]').textContent(),'年付（敬请期待）');
-    await standard.locator('.plan-period').evaluate(node=>{node.value='year';node.dispatchEvent(new Event('change',{bubbles:true}));});
-    assert.equal(await standard.locator('.plan-period').inputValue(),'month');assert.equal(await standard.locator('.plan-price').textContent(),'¥19.80/月');
+    assert.equal(await standard.locator('.plan-period').count(),0);
+    assert.equal(await standard.locator('.plan-annual').count(),0);
+    assert.equal(await standard.locator('.plan-price').textContent(),'¥19.80/月');
     assert.equal(await standard.locator('.plan-selected-quota').textContent(),'本次 500 积分');
     await standard.locator('.btn').click();await page.waitForFunction(()=>__fixtureCallArgs.some(call=>call[0]==='begin_subscription' && call[2]==='month'));
     assert.equal((await page.evaluate(()=>__fixtureCallArgs)).some(call=>call[0]==='begin_subscription' && call[2]==='year'),false);assert.deepEqual(page.errors,[]);

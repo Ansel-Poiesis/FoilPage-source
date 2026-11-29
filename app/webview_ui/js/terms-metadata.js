@@ -9,7 +9,7 @@ window.PublicTermsMetadata = Object.freeze({
     {
       "id": "user-agreement",
       "title": "FoilPage 用户服务协议",
-      "summary": "软件使用权与云端积分独立；内测免积分可撤销；无自动续费，退款联系支持。",
+      "summary": "软件使用权与云端积分独立；卡密权益按规则生效；无自动续费，退款联系支持。",
       "path": "/v1/terms#user-agreement"
     },
     {
@@ -21,7 +21,7 @@ window.PublicTermsMetadata = Object.freeze({
     {
       "id": "user-notice",
       "title": "FoilPage 用户须知与数据说明",
-      "summary": "说明首次准备、内测使用、数据种类、第三方接收方和个人信息权利。",
+      "summary": "说明首次准备、卡密使用、数据种类、第三方接收方和个人信息权利。",
       "path": "/v1/terms#user-notice"
     }
   ]

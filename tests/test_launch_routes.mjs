@@ -38,25 +38,25 @@ async function restoredSettings(page,changes={}) {
 }
 
 for (const launchMode of ['manual','background']) {
-  test(`first entry cannot skip login through ${launchMode} launch or native navigation`,async()=>{
+  test(`first entry opens guest-accessible local workspace through ${launchMode} launch`,async()=>{
     const page=await open({accountAccess:false,launchMode,pendingNativeView:'workbench'});
     try {
-      assert.equal(await page.evaluate(()=>AppState.currentView),'setup');
-      assert.equal(await page.locator('#setupPanel-login').isVisible(),true);
-      assert.equal(await page.locator('#setupNextBtn').isDisabled(),true);
-      assert.equal(await page.locator('#setupWorkbenchBtn').isHidden(),true);
-      assert.equal(await page.locator('#setupTab-environment').isDisabled(),true);
-      assert.equal(await page.locator('#setupTab-models').isDisabled(),true);
-      for(const key of ['workbench','videos','library','browser','links','import']) {
-        assert.equal(await page.locator(`[data-page=${key}]`).isDisabled(),true);
-        await page.evaluate(key=>switchView(key),key);
-        assert.equal(await page.evaluate(()=>AppState.currentView),'setup');
+      assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
+      assert.equal(await page.evaluate(()=>document.body.dataset.accountAccess),'guest');
+      assert.equal(await page.evaluate(()=>AppState.currentView),'workbench','pending native workbench view opens directly in guest mode');
+      for(const key of ['setup','workbench','videos','library','browser','links','import']) {
+        assert.equal(await page.locator(`[data-page=${key}]`).isDisabled(),false);
       }
-      assert.equal(await page.evaluate(()=>Setup.showStep('models')),false);
-      await page.locator('#setupTab-login').focus();await page.keyboard.press('End');
-      assert.equal(await page.locator('#setupTab-login').getAttribute('aria-selected'),'true');
+      await page.locator('[data-page=setup]').click();
+      assert.equal(await page.locator('#setupPanel-login').isVisible(),true);
+      assert.equal(await page.locator('#setupGuestSkipBtn').isVisible(),true);
+      assert.equal(await page.locator('#setupNextBtn').isDisabled(),false);
+      assert.equal(await page.locator('#setupTab-environment').isDisabled(),false);
+      assert.equal(await page.locator('#setupTab-models').isDisabled(),false);
+      await page.locator('#setupGuestSkipBtn').click();
+      assert.equal(await page.locator('#setupPanel-environment').isVisible(),true);
       const calls=await page.evaluate(()=>__fixtureCalls);
-      for(const action of ['get_setup_check','email_login_start','download_model','apply_setup_fixes'])assert(!calls.includes(action),action);
+      assert(!calls.includes('email_login_start'));
       assert.deepEqual(page.errors,[]);
     } finally {await page.close();}
   });
@@ -93,12 +93,16 @@ test('first login unlocks steps only after the bridge reports verified access',a
   } finally {await page.close();}
 });
 
-test('a mere token or an expired cached access cannot unlock entry',async()=>{
+test('a mere token or an expired cached access cannot grant verified cloud status',async()=>{
   const page=await open({loggedIn:true,accountAccess:false,accountExpiry:1});
   try {
     assert.equal(await page.evaluate(()=>AppState.currentView),'setup');
     assert.equal(await page.locator('#setupLoginBtn').isVisible(),true);
-    await page.evaluate(()=>switchView('library'));assert.equal(await page.evaluate(()=>AppState.currentView),'setup');
+    assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
+    assert.equal(await page.evaluate(()=>document.body.dataset.accountAccess),'guest');
+    // Local library remains accessible in guest mode without granting cloud access.
+    await page.evaluate(()=>switchView('library'));
+    assert.equal(await page.evaluate(()=>AppState.currentView),'library');
     assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
     assert.equal(await page.evaluate(()=>__fixtureCalls.filter(x=>x==='email_login_start').length),0);
     assert.deepEqual(page.errors,[]);
@@ -110,7 +114,7 @@ for(const missing of ['address','key','both']) {
     const page=await open({accountAccess:false,settings:{subscription_server_url:missing==='key'?'https://fixture.invalid':'',subscription_license_public_key:missing==='address'?'public-fixture':''}});
     try {
       assert.equal(await page.locator('#setupAccountManageBtn').textContent(),'配置登录服务');
-      assert.equal(await page.locator('#setupNextBtn').isDisabled(),true);
+      assert.equal(await page.locator('#setupNextBtn').isDisabled(),false);
       assert.match(await page.locator('#setupAccountStatus').textContent(),/登录服务尚未配置/);
       await page.locator('#setupAccountManageBtn').click();
       assert.equal(await page.evaluate(()=>AppState.currentView),'subscription');
@@ -123,19 +127,19 @@ for(const missing of ['address','key','both']) {
   });
 }
 
-test('an expired cached session renders centered recovery before the held refresh and only confirmed access unlocks it',async()=>{
+test('an expired cached session renders centered recovery before the held refresh and only confirmed access grants verified status',async()=>{
   const page=await open({loggedIn:true,accountAccess:false,accountExpiry:1,holdRestore:true,paymentServer:'https://fixture.invalid',settings:{subscription_license_public_key:'public-fixture'}});
   try {
     assert.equal(await page.locator('#setupAccountTitle').textContent(),'正在恢复登录');
     assert.equal(await page.locator('#setupAccountCard').getAttribute('aria-busy'),'true');assert.equal(await page.locator('#setupLoginBtn').isHidden(),true);
-    assert.equal(await page.locator('#setupNextBtn').isDisabled(),true);assert.equal(await page.evaluate(()=>__restoreGates.refresh.length),1);
+    assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);assert.equal(await page.evaluate(()=>__restoreGates.refresh.length),1);
     const centered=await page.locator('#setupAccountTitle').evaluate(node=>{const title=node.getBoundingClientRect(),stage=document.getElementById('setupStage').getBoundingClientRect();return Math.abs(title.x+title.width/2-stage.x-stage.width/2)<10;});assert.equal(centered,true);
     assert(!await page.evaluate(()=>__fixtureCalls.includes('email_login_start')));
     await releaseRestore(page,'refresh',{ok:true});await page.waitForFunction(()=>__restoreGates.settings.length===1);
     assert.equal(await page.locator('#setupAccountTitle').textContent(),'正在恢复登录','an accepted refresh without its signed settings has not completed restoration');
     const confirmed=await restoredSettings(page,{account_access:{required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified',revision:1},account_display_name:'恢复的账户'});
     await releaseRestore(page,'settings',confirmed);await page.waitForFunction(()=>!AppState.accountRestorePending&&AccountAccess.allowed());
-    assert.equal(await page.locator('#setupAccountTitle').textContent(),'欢迎回来，恢复的账户'); // TASK-8.24 欢迎语带用户名assert.equal(await page.locator('#setupAccountStatus').textContent(),'恢复的账户');
+    assert.equal(await page.locator('#setupAccountTitle').textContent(),'欢迎回来，恢复的账户');
     assert.equal(await page.locator('#setupAccountCard').getAttribute('aria-busy'),'false');assert.equal(await page.locator('#setupNextBtn').isDisabled(),false);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
@@ -149,7 +153,7 @@ test('a revoked restore synchronizes the cleared session and returns to editable
     await releaseRestore(page,'settings',revoked);await page.waitForFunction(()=>!AppState.accountRestorePending);
     assert.equal(await page.evaluate(()=>AppState.settings.account_login_token),'');assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
     assert.equal(await page.locator('#setupAccountTitle').textContent(),'登录 FoilPage');assert.equal(await page.locator('#setupLoginBtn').isVisible(),true);
-    assert.match(await page.locator('#setupAccountStatus').textContent(),/登录已失效/);assert.equal(await page.locator('#setupNextBtn').isDisabled(),true);
+    assert.match(await page.locator('#setupAccountStatus').textContent(),/登录已失效/);
     await page.locator('#setupLoginBtn').click();assert.equal(await page.locator('#loginEmailInput').isEditable(),true);
     assert(!await page.evaluate(()=>__fixtureCalls.includes('email_login_start')));assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
@@ -193,21 +197,24 @@ test('restore completion keeps a deliberate settings route and connection change
   }finally{await page.close();}
 });
 
-test('remote revocation locks the current page and stale pushes cannot undo a newer verified login',async()=>{
+test('remote revocation drops cloud access to guest mode without hijacking local workspace and rejects stale pushes',async()=>{
   const page=await open({loggedIn:true,launchMode:'background'});
   try {
     assert.equal(await page.evaluate(()=>AppState.currentView),'workbench');
     await page.evaluate(()=>__onState({account_access:{required:true,allowed:false,expires_at:null,reason:'login_required',revision:2}}));
-    assert.equal(await page.evaluate(()=>AppState.currentView),'setup');assert.equal(await page.locator('#setupNextBtn').isDisabled(),true);
+    assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
+    assert.equal(await page.evaluate(()=>document.body.dataset.accountAccess),'guest');
+    assert.equal(await page.evaluate(()=>AppState.currentView),'workbench');
     await page.evaluate(()=>__onState({account_access:{required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified',revision:1}}));
     assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
     await page.evaluate(()=>__onState({account_access:{required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified',revision:3}}));
     assert.equal(await page.evaluate(()=>AccountAccess.allowed()),true);
     await page.locator('[data-page=workbench]').click();
     await page.evaluate(()=>__onState({account_access:{required:true,allowed:false,expires_at:null,reason:'login_required',revision:2}}));
-    assert.equal(await page.evaluate(()=>AppState.currentView),'workbench');
+    assert.equal(await page.evaluate(()=>AccountAccess.allowed()),true);
     await page.evaluate(()=>{AppState.settings.account_access.expires_at=Date.now()/1000-1;AccountAccess.sync();});
-    assert.equal(await page.evaluate(()=>AppState.currentView),'setup');
+    assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
+    assert.equal(await page.evaluate(()=>AppState.currentView),'workbench');
     assert.deepEqual(page.errors,[]);
   } finally {await page.close();}
 });

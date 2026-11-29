@@ -40,8 +40,10 @@ window.Library = (() => {
     translationView: "off",
     translationData: null,
     translationNotice: "",
+    distillMeta: null,
   };
   const translationActivity = new Map(), translationWatches = new Map();
+  const distillActivity = new Map(), distillWatches = new Map();
   let translationViewTask = "";
   let translationViewRequest = 0;
 
@@ -126,6 +128,7 @@ window.Library = (() => {
     close: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg>`,
     subtitles: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 14h8M8 18h5"/></svg>`,
     folder: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`,
+    spark: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/></svg>`,
   };
 
   function hasDraft() {
@@ -449,6 +452,7 @@ window.Library = (() => {
               </div>
             </div>
             <div class="reader-actions">
+              <button class="btn ghost small" id="distillReaderBtn" type="button" disabled>AI 提炼/改写</button>
               <button class="btn ghost small" id="copyReaderBtn" type="button" disabled>复制</button>
               <button class="btn ghost small" id="editReaderBtn" type="button" disabled>编辑</button>
               <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
@@ -472,6 +476,7 @@ window.Library = (() => {
                 <span class="reader-version-note" id="readerVersionNote" hidden></span>
               </div>
               <div id="readerTranslationStatus" class="reader-translation-status" hidden></div>
+              <div id="readerDistillStatus" class="reader-translation-status" hidden></div>
             </header>
             <div class="reader-empty"><div class="big">选择一篇文本</div></div>
           </div>
@@ -501,6 +506,10 @@ window.Library = (() => {
       saveReadingPosition(); host.querySelector('.lib').classList.remove('reading');
       reading.open = false; writeReadingState();
       (host.querySelector('.doc.selected .doc-open') || document.getElementById('libTagFilter'))?.focus();
+    };
+    document.getElementById("distillReaderBtn").onclick = () => {
+      const doc = currentDoc();
+      if (doc && (doc.has_raw || doc.has_final)) showDistillDialog(doc);
     };
     document.getElementById("copyReaderBtn").onclick = copyReaderText;
     document.getElementById("copyReaderPreview").onclick = copyReaderText;
@@ -700,14 +709,17 @@ window.Library = (() => {
       available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
     ];
     const fileActions = [
+      hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyPlainReaderText()},
       hasDocument && {key: 'locate-md', label: '定位文稿文件', icon: ICONS.folder, run: () => useDocumentFile(doc, path => locateFile(path))},
       hasDocument && {key: 'copy-md', label: '复制 Markdown 地址', icon: ICONS.copy, run: () => useDocumentFile(doc, path => copyText(path, 'Markdown 地址已复制'))},
       available && {key: 'copy-video-path', label: '复制视频地址', icon: ICONS.copy, run: () => copyText(doc.source_path, '视频地址已复制')},
       hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
+      {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
     ];
     const processing = [
-      available && {key: 'retranscribe', label: '重新转写…', icon: AppIcons('retry'), run: () => showRetranscribeDialog(doc)},
+      hasDocument && {key: 'distill', label: 'AI 提炼 / 按字数改写…', icon: ICONS.spark, run: () => showDistillDialog(doc)},
       hasDocument && {key: 'translate', label: '翻译…', icon: AppIcons('document'), run: () => showTranslateDialog(doc)},
+      available && {key: 'retranscribe', label: '重新转写…', icon: AppIcons('retry'), run: () => showRetranscribeDialog(doc)},
     ];
     const deletion = [
       {key: 'delete-text', label: '仅删除文稿', effects: '原稿、整理稿、译文和转写过程文件将删除。视频和任务记录保留。',
@@ -749,8 +761,8 @@ window.Library = (() => {
   }
 
   async function useDocumentFile(doc, action) {
-    const tab = doc.task_id === state.selectedId && ['final', 'raw'].includes(state.tab)
-      ? state.tab : doc.has_final ? 'final' : 'raw';
+    const tab = doc.task_id === state.selectedId && ['final', 'raw', 'distill'].includes(state.tab)
+      ? state.tab : doc.has_final ? 'final' : doc.has_raw ? 'raw' : 'distill';
     const result = await AppApi.reader(doc.task_id, tab);
     if (!result?.ok || !result.path) throw new Error(result?.error || '无法定位文稿文件');
     await action(result.path);
@@ -837,6 +849,7 @@ window.Library = (() => {
     const tabs = [
       { key: "final", label: "整理稿", enabled: !!(task && task.has_final) },
       { key: "raw", label: "原始转写", enabled: !!(task && task.has_raw) },
+      { key: "distill", label: "精简稿", enabled: !!(task && task.has_distill) },
     ];
     tabs.forEach((t) => {
       let el = wrap.querySelector('[data-version="' + t.key + '"]');
@@ -847,7 +860,7 @@ window.Library = (() => {
         el.textContent = I18n.t(t.label);
         el.onclick = () => {
           if (el.disabled || (state.tab === t.key && state.readerReady && !state.comparing)) return;
-          discardBefore(() => { state.tab = t.key; loadReader(state.selectedId, true); });
+          discardBefore(() => { state.tab = t.key; state.translationView = 'off'; loadReader(state.selectedId, true); });
         };
         wrap.appendChild(el);
       }
@@ -883,7 +896,7 @@ window.Library = (() => {
     state.listLoading = false; state.listError = false;
     const selection = docs.find(doc => doc.task_id === state.selectedId);
     const matching = sortedDocs(applyTagFilter(docs, filter));
-    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
+    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_distill,d.distill_mode,d.distill_target_chars,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
@@ -904,7 +917,7 @@ window.Library = (() => {
       }
     }
     const current = currentDoc();
-    const versionRemoved = current && ((state.tab === 'raw' && !current.has_raw) || (state.tab === 'final' && !current.has_final));
+    const versionRemoved = current && ((state.tab === 'raw' && !current.has_raw) || (state.tab === 'final' && !current.has_final) || (state.tab === 'distill' && !current.has_distill));
     const needReader = current && ((!keepReader && !state.readerReady) || versionRemoved);
     if (!state.editing && !current) {
       if (matching.length && !filter) chooseDocument(matching[0]);
@@ -1194,6 +1207,217 @@ window.Library = (() => {
     setTimeout(poll, 2000);
   }
 
+  function renderDistillStatus() {
+    const host = document.getElementById('readerDistillStatus');
+    if (!host) return;
+    const doc = currentDoc(), run = distillActivity.get(state.selectedId);
+    const messages = [];
+    let action = null;
+    if (run?.status === 'running') {
+      const label = run.mode === 'rewrite_length' && run.targetChars
+        ? `正在 AI 改写（目标约 ${run.targetChars} 字），可继续阅读`
+        : '正在提取精华要点，可继续阅读';
+      messages.push(I18n.t(label));
+    }
+    if (run?.status === 'unknown') {
+      messages.push(I18n.t('暂不能确认 AI 提炼结果'));
+      action = ['刷新状态', () => refreshDistillStatus(doc.task_id, true)];
+    }
+    if (run?.status === 'failed') {
+      messages.push(I18n.t(doc?.has_distill || run.hasDistill ? '本次 AI 提炼失败，仍可查看上次精简稿' : 'AI 提炼/改写失败'));
+      if (run.error && run.error !== 'AI 提炼/改写失败') messages.push(run.error);
+      action = ['重试', () => showDistillDialog(doc)];
+    }
+    if (run?.status === 'done' && run.notify) {
+      messages.push(I18n.t(run.hasDistill ? '精简稿已生成' : '生成已完成，但精简稿暂不可用'));
+      if (run.hasDistill) action = ['查看精简稿', () => discardBefore(() => {
+        run.notify = false;
+        state.tab = 'distill';
+        state.translationView = 'off';
+        loadReader(doc.task_id, true);
+      })];
+    }
+    host.hidden = !doc || !messages.length;
+    const message = messages.join(' · ');
+    if (host.dataset.taskId === doc?.task_id && host.dataset.message === message
+        && host.dataset.action === (action?.[0] || '')) return;
+    host.dataset.taskId = doc?.task_id || '';
+    host.dataset.message = message;
+    host.dataset.action = action?.[0] || '';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    status.textContent = message;
+    host.replaceChildren(status);
+    if (!host.hidden && action) {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'btn ghost small';
+      button.textContent = I18n.t(action[0]); button.onclick = action[1];
+      host.append(button);
+    }
+  }
+
+  function applyDistillStatus(taskId, status) {
+    const previous = distillActivity.get(taskId);
+    const phase = status?.running ? 'running' : status?.status;
+    if (!['running', 'failed', 'done', 'unknown'].includes(phase)) return;
+    if (!previous && phase === 'done') return;
+    const ready = phase === 'done' && ['running', 'unknown'].includes(previous?.status);
+    distillActivity.set(taskId, {
+      ...previous,
+      status: phase,
+      error: status?.error || '',
+      mode: status?.mode || previous?.mode || '',
+      targetChars: status?.target_chars ?? previous?.targetChars ?? 0,
+      hasDistill: status?.has_distill ?? previous?.hasDistill ?? false,
+      notify: ready || previous?.notify,
+    });
+    if (AppState.currentView !== 'library') return;
+    if (taskId === state.selectedId) renderDistillStatus();
+    if (ready) {
+      toast('精简稿已生成');
+      void loadDocs(true);
+    }
+  }
+
+  async function refreshDistillStatus(taskId, manual = false) {
+    if (distillWatches.has(taskId) || typeof AppApi.distillStatus !== 'function') return;
+    const context = distillActivity.get(taskId);
+    try {
+      const status = await AppApi.distillStatus(taskId);
+      if (distillWatches.has(taskId) || distillActivity.get(taskId) !== context) return;
+      if (status?.running) {
+        startDistillPoll(taskId, status.mode || context?.mode || 'essence', status.target_chars || context?.targetChars || 0);
+      } else {
+        applyDistillStatus(taskId, status);
+      }
+    } catch (_) {
+      if (manual && distillActivity.get(taskId) === context) toast('暂不能确认 AI 提炼状态', 'error');
+    }
+  }
+
+  function startDistillPoll(taskId, mode, targetChars) {
+    const watch = {ticks: 0, misses: 0};
+    distillWatches.set(taskId, watch);
+    distillActivity.set(taskId, {...distillActivity.get(taskId), status: 'running', mode, targetChars, notify: false});
+    if (state.selectedId === taskId) renderDistillStatus();
+    const poll = async () => {
+      if (distillWatches.get(taskId) !== watch) return;
+      let status;
+      try { status = await AppApi.distillStatus(taskId); } catch (_) { /* Retry temporary bridge failure. */ }
+      if (distillWatches.get(taskId) !== watch) return;
+      const terminal = !status?.running && ['done', 'failed'].includes(status?.status);
+      if (status?.running || status?.status === 'running') watch.misses = 0;
+      else watch.misses += 1;
+      if (terminal || ++watch.ticks >= 300 || watch.misses >= 5) {
+        distillWatches.delete(taskId);
+        applyDistillStatus(taskId, terminal ? status : {status: 'unknown'});
+        return;
+      }
+      setTimeout(poll, 2000);
+    };
+    setTimeout(poll, 2000);
+  }
+
+  function showDistillDialog(doc) {
+    const settings = AppState.settings || {};
+    const billing = settings.agent_billing_mode === "hosted";
+    const customProfiles = Array.isArray(settings.agent_custom_profiles) ? settings.agent_custom_profiles : [];
+    const customOptions = customProfiles
+      .filter(p => p && p.id && p.name)
+      .map(p => `<option value="custom:${String(p.id).replace(/"/g, '&quot;')}">${String(p.name).replace(/[<>&]/g, '')}</option>`)
+      .join("");
+    const mask = openModal(
+      `AI 提炼 / 改写「${doc.title || '当前文本'}」`,
+      `<div class="modal-field">
+         <label>处理方式</label>
+         <div class="distill-mode-grid" role="radiogroup" aria-label="AI 提炼方式">
+           <button type="button" class="distill-mode-card active" data-distill-mode="essence" role="radio" aria-checked="true">
+             <strong>提取精华 / 重点速读</strong>
+             <span>一句话结论 + 3–6 条结构化要点 + 金句/行动项</span>
+           </button>
+           <button type="button" class="distill-mode-card" data-distill-mode="rewrite_length" role="radio" aria-checked="false">
+             <strong>AI 按字数重写</strong>
+             <span>基于原文重写为指定篇幅的成篇中文文章</span>
+           </button>
+         </div>
+       </div>
+       <div id="distillLengthFields" hidden>
+         <div class="modal-field">
+           <label for="distillTargetChars">目标字数</label>
+           <div class="distill-presets">
+             <button type="button" class="btn ghost small" data-chars="300">300 字速读</button>
+             <button type="button" class="btn ghost small active" data-chars="800">800 字短文</button>
+             <button type="button" class="btn ghost small" data-chars="1500">1500 字成篇</button>
+             <input id="distillTargetChars" class="ctrl distill-chars-input" type="number" min="100" max="10000" step="50" value="800" aria-label="自定义目标字数" />
+           </div>
+         </div>
+         <div class="modal-field">
+           <label for="distillProfile">写作风格（可选）</label>
+           <select id="distillProfile" class="ctrl" style="width:100%">
+             <option value="">默认平衡风格</option>
+             <option value="knowledge">知识干货（原理与方法）</option>
+             <option value="consulting">专业咨询（结论先行）</option>
+             <option value="emotional_copy">情绪叙事（细腻有画面感）</option>
+             ${customOptions}
+           </select>
+         </div>
+       </div>
+       <div class="modal-field">
+         <label for="distillInstruction">补充要求（可选）</label>
+         <input id="distillInstruction" class="ctrl" type="text" maxlength="300" placeholder="例如：突出案例与数字 / 改成适合口播的节奏" />
+       </div>
+       <p class="modal-note">不依赖原视频、不重跑语音转写；结果单独保存在「精简稿」标签页，不覆盖原整理稿。${billing ? "托管模式按 AI 积分计费（与整理同口径）。" : "BYOK 模式使用自配 API Key。"}</p>`,
+      `<button class="btn ghost" id="distillCancel" type="button">取消</button><button class="btn primary" id="distillStart" type="button">开始生成</button>`,
+    );
+    let selectedMode = "essence";
+    const lengthBox = mask.querySelector("#distillLengthFields");
+    const charsInput = mask.querySelector("#distillTargetChars");
+    const presetButtons = [...mask.querySelectorAll(".distill-presets [data-chars]")];
+    const modeCards = [...mask.querySelectorAll("[data-distill-mode]")];
+    const syncPresets = () => {
+      const current = String(charsInput.value || "").trim();
+      presetButtons.forEach(btn => btn.classList.toggle("active", btn.dataset.chars === current));
+    };
+    modeCards.forEach(card => {
+      card.onclick = () => {
+        selectedMode = card.dataset.distillMode;
+        modeCards.forEach(c => {
+          const on = c === card;
+          c.classList.toggle("active", on);
+          c.setAttribute("aria-checked", String(on));
+        });
+        lengthBox.hidden = selectedMode !== "rewrite_length";
+      };
+    });
+    presetButtons.forEach(btn => {
+      btn.onclick = () => { charsInput.value = btn.dataset.chars; syncPresets(); };
+    });
+    charsInput.oninput = syncPresets;
+    mask.querySelector("#distillCancel").onclick = closeModal;
+    mask.querySelector("#distillStart").onclick = async () => {
+      const targetChars = selectedMode === "rewrite_length" ? parseInt(charsInput.value, 10) : 0;
+      if (selectedMode === "rewrite_length" && (!Number.isFinite(targetChars) || targetChars < 100 || targetChars > 10000)) {
+        toast("目标字数需在 100–10000 字之间", "error");
+        charsInput.focus();
+        return;
+      }
+      const profile = selectedMode === "rewrite_length" ? mask.querySelector("#distillProfile").value : "";
+      const instruction = mask.querySelector("#distillInstruction").value.trim();
+      const startBtn = mask.querySelector("#distillStart");
+      startBtn.disabled = true;
+      try {
+        const result = await AppApi.distillText(doc.task_id, selectedMode, targetChars, profile, instruction);
+        if (!result?.ok) throw new Error(result?.error || "生成未能开始");
+        closeModal();
+        toast(selectedMode === "essence" ? "已开始提取精华，完成后可在「精简稿」查看" : `已开始 AI 改写（约 ${targetChars} 字），完成后可在「精简稿」查看`);
+        startDistillPoll(doc.task_id, selectedMode, targetChars);
+      } catch (error) {
+        if (startBtn.isConnected) startBtn.disabled = false;
+        toast(error.message || "生成未能开始", "error");
+      }
+    };
+  }
+
   /* 重新转写…（TASK-8.24：可选模式）与 翻译… 弹窗 */
   function showRetranscribeDialog(doc) {
     const s = AppState.settings || {};
@@ -1335,17 +1559,31 @@ window.Library = (() => {
         updateReaderActions();
         return;
       }
-      state.tab = ['final','raw'].includes(data.tab) ? data.tab : requestedTab;
+      state.tab = ['final', 'raw', 'distill'].includes(data.tab) ? data.tab : requestedTab;
       state.readerReady = true;
       state.readerText = data.text || "";
       state.readerRevision = typeof data.revision === "string" ? data.revision : null;
       state.readerTruncated = !!data.truncated;
-      replaceReaderContent(Markdown.render(data.text));
+      state.distillMeta = state.tab === 'distill' ? {
+        mode: data.distill_mode || '',
+        targetChars: data.distill_target_chars || '',
+      } : null;
+      let html = Markdown.render(data.text);
+      if (state.tab === 'distill') {
+        const badge = document.createElement('div');
+        badge.className = 'translation-badge distill-badge';
+        badge.textContent = state.distillMeta?.mode === 'rewrite_length' && state.distillMeta.targetChars
+          ? `AI 改写 · 目标约 ${state.distillMeta.targetChars} 字`
+          : '精华速读';
+        html = badge.outerHTML + html;
+      }
+      replaceReaderContent(html);
       await document.fonts.ready;
       if (serial !== readerRequest || taskId !== state.selectedId || AppState.currentView !== 'library') return;
       updateReaderActions(state.tab);
       renderTranslationTabs();
       refreshTranslationStatus(taskId);
+      refreshDistillStatus(taskId);
       if (state.translationView !== "off") {
         const desired = state.translationView; state.translationView = 'off';
         await setTranslationView(desired);
@@ -1364,6 +1602,7 @@ window.Library = (() => {
   }
 
   function updateReaderActions() {
+    const distill = document.getElementById("distillReaderBtn");
     const copy = document.getElementById("copyReaderBtn");
     const edit = document.getElementById("editReaderBtn");
     const save = document.getElementById("saveReaderBtn");
@@ -1378,10 +1617,15 @@ window.Library = (() => {
       || AppState.tasks.some(item => item.task_id === selected.task_id));
     menu.hidden = state.editing && !hasRelatedActions;
     menu.disabled = !selected;
+    if (distill) {
+      distill.hidden = state.editing || state.comparing;
+      distill.disabled = !selected || !(selected.has_raw || selected.has_final);
+      distill.title = I18n.t('提取精华或按指定字数 AI 改写（单独存放，不覆盖原整理稿）');
+    }
     if (copy) {
       copy.hidden = preview || state.editing;
       copy.disabled = !ready || state.comparing;
-      copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'raw' ? '复制原始转写' : '复制整理稿');
+      copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
     }
     document.getElementById("readerPreviewNotice").hidden = !preview;
     if (edit) { edit.hidden = state.editing; edit.disabled = !editable; }
@@ -1414,6 +1658,47 @@ window.Library = (() => {
     }
     if (!state.readerText) return;
     copyText(state.readerText, state.readerTruncated ? "已复制可见部分" : "Markdown 已复制");
+  }
+
+  function copyPlainReaderText() {
+    const raw = state.translationView !== "off" ? state.translationData?.text : state.readerText;
+    if (!raw) return;
+    const plain = window.LibraryModel?.stripMarkdown ? window.LibraryModel.stripMarkdown(raw) : raw;
+    copyText(plain, "纯文本已复制（已去除 Markdown 符号）");
+  }
+
+  function showBatchExportDialog() {
+    const visibleIds = (state.docs || []).map(d => d.task_id).filter(Boolean);
+    if (!visibleIds.length) { toast("当前没有可导出的文稿", "error"); return; }
+    const mask = openModal(
+      "批量导出文稿",
+      `<div class="modal-field">
+         <label for="batchExportFormat">导出格式</label>
+         <select id="batchExportFormat" class="ctrl" style="width:100%">
+           <option value="md">Markdown 原格式（.md，保留标题与加粗）</option>
+           <option value="txt">纯文本（.txt，去除 Markdown 符号，适合直接粘贴）</option>
+         </select>
+       </div>
+       <p class="modal-note">将打包当前列表中的 ${visibleIds.length} 篇文稿（含已生成的精简稿）为一个 ZIP 压缩包。</p>`,
+      `<button class="btn ghost" id="batchExportCancel" type="button">取消</button><button class="btn primary" id="batchExportConfirm" type="button">选择保存位置</button>`
+    );
+    mask.querySelector("#batchExportCancel").onclick = closeModal;
+    const confirmBtn = mask.querySelector("#batchExportConfirm");
+    confirmBtn.onclick = async () => {
+      const plain = mask.querySelector("#batchExportFormat").value === "txt";
+      confirmBtn.disabled = true;
+      try {
+        const picked = await AppApi.pickSaveFile(plain ? "FoilPage-纯文本导出.zip" : "FoilPage-文稿导出.zip");
+        if (!picked?.ok || !picked.path) { confirmBtn.disabled = false; return; }
+        const res = await AppApi.exportDocumentsZip(visibleIds, picked.path, plain);
+        if (!res?.ok) throw new Error(res?.error || "导出失败，请重试");
+        closeModal();
+        toast(`已导出 ${res.count || visibleIds.length} 份文稿到 ZIP`);
+      } catch (error) {
+        if (confirmBtn.isConnected) confirmBtn.disabled = false;
+        toast(error.message || "导出失败，请重试", "error");
+      }
+    };
   }
 
   function beginEditing() {
@@ -1521,7 +1806,7 @@ window.Library = (() => {
   async function performDelete(doc, action) {
     const id = doc.task_id;
     if (deleting.has(id)) return;
-    if ((state.selectedId === id && state.editing) || pendingSaves.has(id + '@raw') || pendingSaves.has(id + '@final')) {
+    if ((state.selectedId === id && state.editing) || pendingSaves.has(id + '@raw') || pendingSaves.has(id + '@final') || pendingSaves.has(id + '@distill')) {
       toast('请先保存或取消当前文稿的修改', 'error');
       return;
     }
@@ -1596,6 +1881,7 @@ window.Library = (() => {
     versionNote.textContent = I18n.t(doc.has_final ? '仅有整理稿' : '仅有原始转写');
     renderTagEditor();
     renderTranslationStatus();
+    renderDistillStatus();
   }
 
   function normalizeTitleText(value) {

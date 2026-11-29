@@ -606,13 +606,11 @@ test('browser pairing and missing paths are safely disabled while loading; pairi
     await waitForRequest(page,'browser_status',1);
     assert.equal(await page.locator('#pairBrowser').isDisabled(),true);assert.equal(await page.locator('#extensionDir').isDisabled(),true);
     await releaseMock(page,'browser_status',status);
-    await page.locator('.browser-install-steps button').nth(2).click();
-    assert.equal(await page.locator('#pairBrowser').isVisible(),true,'connection is available in its dedicated installation step');
+    assert.equal(await page.locator('#pairBrowser').isVisible(),true,'connection is directly visible in single-page checklist');
     await page.waitForFunction(()=>!document.getElementById('pairBrowser').disabled);await page.locator('#pairBrowser').click();
     await waitForRequest(page,'begin_browser_pairing',1);
     await page.locator('[data-page=links]').click();await page.locator('[data-page=browser]').click();
     await waitForRequest(page,'browser_status',2);await releaseMock(page,'browser_status',status);
-    await page.locator('.browser-install-steps button').nth(2).click();
     await page.waitForFunction(()=>document.getElementById('pairBrowser').dataset.serviceReady==='true');
     assert.equal(await page.locator('#pairBrowser').isDisabled(),true);assert.equal(await page.locator('#extensionDir').isDisabled(),false);
     await page.locator('#pairBrowser').dispatchEvent('click');
@@ -856,10 +854,11 @@ test('a settings acknowledgement cannot restore an old account gate and changing
     next.account_access={required:true,allowed:true,expires_at:Date.now()/1000+3600,reason:'verified'};
     await releaseMock(page,'save_settings',next);await page.waitForFunction(()=>__saveFinished);
     assert.equal(await page.evaluate(()=>AppState.settings.subscription_server_url),'https://fixture-b.invalid');assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
-    const locked=page.locator('[data-page=workbench]');
-    assert.equal(await locked.evaluate(node=>node.disabled),true,'content navigation is disabled after its account trust is invalidated');
-    assert.equal(await locked.getAttribute('aria-disabled'),'true');
-    assert.match(await locked.getAttribute('aria-description'),/请先登录/);
+    // Guest local-first mode: cloud trust drops to guest (AccountAccess.allowed() === false),
+    // while local workspace navigation stays usable without locking out local files.
+    assert.equal(await page.evaluate(()=>document.body.dataset.accountAccess),'guest');
+    const workbench=page.locator('[data-page=workbench]');
+    assert.equal(await workbench.evaluate(node=>node.disabled),false,'local navigation stays open in guest mode after cloud trust drops');
     assert.equal(await page.evaluate(()=>AppState.currentView),'settings','the current repair page remains accessible');
     await page.locator('[data-page=setup]').click();
     await page.waitForFunction(()=>AppState.currentView==='setup');
@@ -867,19 +866,15 @@ test('a settings acknowledgement cannot restore an old account gate and changing
   }finally{await page.close();}
 });
 
-test('startup group saves the ci runner wakeup toggle',async()=>{
+test('public startup group omits developer-only ci runner toggle',async()=>{
   const page=await open('settings','startup',{settings:{ci_runner_wakeup:false}});try{
-    const sw=page.getByRole('switch',{name:'启动时唤起工程 CI 服务'});
-    assert.equal(await sw.getAttribute('aria-checked'),'false');
-    const acknowledgements=await page.evaluate(()=>__configurationToasts.length);
-    await sw.click();await page.waitForFunction((n)=>__configurationToasts.length===n+1,acknowledgements);
-    await page.waitForFunction(()=>AppState.settings.ci_runner_wakeup===true);
-    assert.equal(await sw.getAttribute('aria-checked'),'true');
+    assert.equal(await page.getByRole('switch',{name:'启动时唤起工程 CI 服务'}).count(),0);
+    assert.equal(await page.getByRole('switch',{name:'开机静默启动'}).count(),1);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 
-test('faq lives above subscription in the sidebar and renders its own page',async()=>{
+test('faq lives above subscription in the sidebar and renders contact info at the bottom',async()=>{
   const page=await open('settings','ui');try{
     const labels=await page.locator('.nav-row .nav-label').allTextContents();
     assert.ok(!labels.includes('新手引导'),'guide hidden from the sidebar');
@@ -888,11 +883,14 @@ test('faq lives above subscription in the sidebar and renders its own page',asyn
     assert.ok(faqIdx<subIdx&&subIdx<setIdx,'faq sits above subscription');
     await page.locator(".nav-row[data-page='faq']").click();
     const groups=await page.locator('#page-faq .set-group h3').allTextContents();
+    assert.equal(groups[0],'下载与任务','no redundant top header card');
+    assert.equal(groups.at(-1),'联系与支持','contact section sits at the bottom');
     assert.ok(groups.includes('下载与任务')&&groups.includes('付费与权益'),`faq page groups: ${groups.join(',')}`);
     const count=await page.locator('#page-faq .faq-item').count();
     assert.ok(count>=20,`expected >=20 faq items, got ${count}`);
     await page.locator('#page-faq .faq-item summary',{hasText:'下载失败了，需要马上做什么吗？'}).first().click();
     assert.match(await page.locator('#page-faq .faq-item[open] .faq-answer').first().textContent(),/不必惊慌/);
+    assert.match(await page.locator('#faqContactGroup').textContent(),/2029774968/);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });

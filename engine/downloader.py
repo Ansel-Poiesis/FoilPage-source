@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import shutil
 import tempfile
+import threading
 import time
 import re
 import urllib.error
@@ -13,7 +14,7 @@ import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .dns_fallback import install_dns_fallback
 
@@ -548,12 +549,15 @@ def _is_network_like_error(exc: Exception, lowered_message: str) -> bool:
         return False
     markers = (
         "timed out", "timeout", "connection reset", "connection refused",
-        "connection aborted", "name or service not known",
+        "connection aborted", "failed to establish a new connection",
+        "name or service not known",
         "temporary failure in name resolution", "network is unreachable",
         "no route to host", "server disconnected", "remote end closed",
-        "connection closed unexpectedly", "http error 5", "http error 429",
+        "remote host closed", "connection closed unexpectedly",
+        "http error 5", "http error 429",
         "too many requests", "temporarily unavailable", "service unavailable",
-        "errno 110", "errno 1006", "errno 10054",
+        "errno 110", "errno 1006", "errno 10054", "winerror 100",
+        "积极拒绝", "强迫关闭", "没有正确答复", "mcdn.bilivideo", "szbdyd.com",
     )
     return any(marker in lowered_message for marker in markers)
 
@@ -578,18 +582,17 @@ def normalized_download_error(
         if platform == "douyin":
             return DownloadAdapterError(
                 "douyin_verification_required",
-                "抖音详情解析被平台的网页校验拦截（yt-dlp 要求 Fresh cookies）；"
-                "这不代表账号一定已退出。请刷新当前视频页并让视频播放后重试；"
-                "若重复出现，说明当前抖音校验暂不兼容本机解析器。",
+                "抖音触发了网页安全校验（平台要求 Fresh cookies，这不代表账号一定已退出）。"
+                "请按 F5 刷新视频页、让画面正常播放 2 秒后再点下载；若弹出滑块请先完成验证。",
                 retryable=False,
             )
         return DownloadAdapterError(
             "authorization_required",
             (
-                "抖音解析失败（可能是网络波动或登录状态已过期）；请回到视频页"
-                "让视频播放后重新点击下载，若仍失败请刷新抖音页面后重试"
+                "抖音解析失败（可能是网络波动或页面登录态过期）；请回到视频页"
+                "让画面播放 2 秒后重下，仍失败请按 F5 刷新页面后再试"
                 if browser_session_supplied else
-                "已获取视频详情链接，但平台要求登录；可在设置 - 浏览器启用兼容下载"
+                "该视频需要登录平台后才能获取，建议在已登录的浏览器中通过 FoilPage 扩展直接提交下载（可在设置 - 浏览器完成配对）"
             ),
             retryable=False,
         )
@@ -599,15 +602,14 @@ def normalized_download_error(
     )):
         return DownloadAdapterError(
             "authorization_required",
-            "该视频需要登录或会员权限，请先在浏览器确认账号可正常播放后重试",
+            "该视频需要登录或会员权限；请先在浏览器确认账号可正常播放，再通过浏览器扩展提交下载",
             retryable=False,
         )
     if "412" in lowered or "precondition failed" in lowered:
         return DownloadAdapterError(
             "source_rate_limited",
-            "B 站暂时拒绝了请求（HTTP 412），请稍后重试或先在浏览器登录后再下载；"
-            "若在使用 VPN/代理（含系统代理模式），国内平台会拒绝境外出口，"
-            "请关闭或配置放行国内域名——关闭代理后此前被拦截的任务会自动重新下载",
+            "B 站暂时拒绝了下载请求（HTTP 412）。若正在使用 VPN/代理，请先关闭或放行国内域名直连"
+            "（关闭后被拦截的任务会自动重试）；无代理时可稍候片刻或先在浏览器登录 B 站后再试",
             retryable=True,
         )
     if any(marker in lowered for marker in (
@@ -615,7 +617,7 @@ def normalized_download_error(
     )):
         return DownloadAdapterError(
             "authorization_required",
-            "平台要求验证非机器人访问；请在浏览器登录该平台后重试，或在设置中配置 JavaScript 运行时",
+            "平台触发了人机验证：请先在浏览器登录该平台并刷新视频页后再试；YouTube 用户若持续遇到，请安装 Deno 并在「设置 → 数据」配置路径",
             retryable=False,
         )
     if any(marker in lowered for marker in (
@@ -623,8 +625,8 @@ def normalized_download_error(
     )):
         return DownloadAdapterError(
             "js_runtime_missing",
-            "平台升级了反爬验证，需要 JavaScript 运行时（推荐 Deno）。"
-            "请安装 Deno（https://docs.deno.com）或在设置中指定其路径后重试",
+            "平台升级了播放校验，需要 JavaScript 运行时（推荐 Deno）。"
+            "请安装 Deno（https://docs.deno.com）或在「设置 → 数据」指定其路径后重试",
             retryable=True,
         )
     if platform == "youtube" and ("http error 403" in lowered or "forbidden" in lowered):
@@ -632,8 +634,8 @@ def normalized_download_error(
         # symptom of a missing JS runtime, not a transient network fault.
         return DownloadAdapterError(
             "js_runtime_missing",
-            "YouTube 拒绝了下载请求（HTTP 403），通常因缺少 JavaScript 运行时。"
-            "请安装 Deno（https://docs.deno.com）或在设置中指定其路径后重试",
+            "YouTube 拒绝了下载请求（HTTP 403），常见原因是缺少 JavaScript 运行时。"
+            "请安装 Deno（https://docs.deno.com）或在「设置 → 数据」指定其路径后重试",
             retryable=True,
         )
     if any(marker in lowered for marker in (
@@ -641,21 +643,24 @@ def normalized_download_error(
         "该视频已失效", "视频已被删除",
     )):
         return DownloadAdapterError(
-            "source_unavailable", "该视频不存在、已删除或当前不可访问", retryable=False,
+            "source_unavailable", "该视频不存在、已被删除或设为私密，暂时无法下载", retryable=False,
         )
     if "unsupported url" in lowered:
         return DownloadAdapterError(
             "unsupported_source",
-            "未识别到可下载的视频详情链接，请回到视频画面重新添加",
+            "未识别到可下载的视频详情链接，请打开具体视频播放页后重新复制链接",
             retryable=False,
         )
     if getattr(exc, "errno", None) == 22 or "invalid argument" in lowered:
         return DownloadAdapterError(
             "invalid_filename",
-            "平台标题包含 Windows 不支持的文件名字符，已清理；请重试任务",
+            "视频标题包含 Windows 不支持的文件名字符，系统已自动清理，请重试任务",
             retryable=True,
         )
-    return DownloadAdapterError("download_failed", message, retryable=True)
+    clean_msg = re.sub(r"^\s*ERROR:\s*(?:\[[^\]]+\]\s*)?", "", message).strip()
+    if clean_msg and not any("\u4e00" <= ch <= "\u9fff" for ch in clean_msg):
+        clean_msg = f"下载解析失败，请刷新视频页或检查网络/代理后重试（{clean_msg[:180]}）"
+    return DownloadAdapterError("download_failed", clean_msg or "下载未完成，请检查网络或刷新视频页后重试", retryable=True)
 
 
 class DownloadAdapter(Protocol):
@@ -742,6 +747,200 @@ def proxy_route_for_platform(
     return "" if platform in DOMESTIC_PLATFORMS else None
 
 
+_BILI_LIST_PATH_RE = re.compile(r"^/(?:list|medialist/play)/", re.I)
+_BILI_BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
+_BILI_CDN_LOCK = threading.Lock()
+_BILI_CDN_INSTALLED = False
+
+
+def normalize_platform_url(url: str) -> str:
+    """Normalize Bilibili playlist/watchlater/medialist URLs to single-video
+    canonical /video/<id> URLs when bvid/aid/oid is present."""
+    raw = str(url or "").strip()
+    if not raw or detect_platform(raw) != "bilibili":
+        return raw
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw
+    if not _BILI_LIST_PATH_RE.match(parsed.path or ""):
+        return raw
+    params = parse_qs(parsed.query)
+    video_id = next(
+        (val.strip() for val in params.get("bvid", ()) if _BILI_BVID_RE.match(val.strip())),
+        "",
+    )
+    if not video_id:
+        for key in ("aid", "oid"):
+            aid = next(
+                (val.strip() for val in params.get(key, ()) if re.fullmatch(r"\d{4,}", val.strip())),
+                "",
+            )
+            if aid:
+                video_id = f"av{aid}"
+                break
+    if not video_id:
+        return raw
+    part = next(
+        (val.strip() for val in params.get("p", ()) if val.strip().isdigit() and int(val.strip()) > 1),
+        "",
+    )
+    canonical = f"https://www.bilibili.com/video/{video_id}"
+    return f"{canonical}?p={part}" if part else canonical
+
+
+def _is_bilibili_pcdn_url(url: str) -> bool:
+    """True for Bilibili PCDN hosts (e.g. *.mcdn.bilivideo.cn:8082 / szbdyd.com)
+    that frequently refuse TCP connections ([WinError 10061]) on consumer ISPs."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if (
+        host == "mcdn.bilivideo.cn"
+        or host.endswith(".mcdn.bilivideo.cn")
+        or host == "mcdn.bilivideo.com"
+        or host.endswith(".mcdn.bilivideo.com")
+        or host == "szbdyd.com"
+        or host.endswith(".szbdyd.com")
+    ):
+        return True
+    if (host == "bilivideo.cn" or host.endswith(".bilivideo.cn")) and parsed.port not in (None, 80, 443):
+        return True
+    return False
+
+
+def _pick_official_bilibili_backup(item: Mapping[str, object]) -> str:
+    raw = item.get("backupUrl")
+    if not isinstance(raw, list) or not raw:
+        raw = item.get("backup_url")
+    if not isinstance(raw, list) or not raw:
+        return ""
+    candidates = [
+        str(entry).strip()
+        for entry in raw
+        if isinstance(entry, str)
+        and entry.strip().startswith("https://")
+        and not _is_bilibili_pcdn_url(entry)
+    ]
+    if not candidates:
+        return ""
+    for candidate in candidates:
+        host = (urlparse(candidate).hostname or "").lower()
+        if host.startswith("upos-"):
+            return candidate
+    return candidates[0]
+
+
+def _rewrite_bilibili_stream_item(item: object, *, url_keys: tuple[str, ...]) -> object:
+    if not isinstance(item, dict):
+        return item
+    primary = ""
+    for key in url_keys:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            primary = value.strip()
+            break
+    if not _is_bilibili_pcdn_url(primary):
+        return item
+    replacement = _pick_official_bilibili_backup(item)
+    if not replacement:
+        return item
+    updated = dict(item)
+    for key in url_keys:
+        if key in updated and isinstance(updated[key], str):
+            updated[key] = replacement
+    return updated
+
+
+def _prefer_official_bilibili_cdn(play_info: object) -> object:
+    """Promote signed official mirror backupUrls over fragile PCDN baseUrls
+    without mutating the caller's original play_info dict."""
+    if not isinstance(play_info, dict):
+        return play_info
+    changed = False
+    result = dict(play_info)
+    dash = play_info.get("dash")
+    if isinstance(dash, dict):
+        dash_copy = dict(dash)
+        dash_changed = False
+        for stream_key in ("video", "audio"):
+            streams = dash.get(stream_key)
+            if isinstance(streams, list):
+                new_streams = [
+                    _rewrite_bilibili_stream_item(entry, url_keys=("baseUrl", "base_url", "url"))
+                    for entry in streams
+                ]
+                if any(new is not old for new, old in zip(new_streams, streams)):
+                    dash_copy[stream_key] = new_streams
+                    dash_changed = True
+        dolby = dash.get("dolby")
+        if isinstance(dolby, dict) and isinstance(dolby.get("audio"), list):
+            dolby_streams = dolby["audio"]
+            new_dolby = [
+                _rewrite_bilibili_stream_item(entry, url_keys=("baseUrl", "base_url", "url"))
+                for entry in dolby_streams
+            ]
+            if any(new is not old for new, old in zip(new_dolby, dolby_streams)):
+                dash_copy["dolby"] = {**dolby, "audio": new_dolby}
+                dash_changed = True
+        flac = dash.get("flac")
+        if isinstance(flac, dict) and isinstance(flac.get("audio"), dict):
+            new_flac = _rewrite_bilibili_stream_item(
+                flac["audio"], url_keys=("baseUrl", "base_url", "url"),
+            )
+            if new_flac is not flac["audio"]:
+                dash_copy["flac"] = {**flac, "audio": new_flac}
+                dash_changed = True
+        if dash_changed:
+            result["dash"] = dash_copy
+            changed = True
+    durl = play_info.get("durl")
+    if isinstance(durl, list):
+        new_durl = [
+            _rewrite_bilibili_stream_item(entry, url_keys=("url",))
+            for entry in durl
+        ]
+        if any(new is not old for new, old in zip(new_durl, durl)):
+            result["durl"] = new_durl
+            changed = True
+    return result if changed else play_info
+
+
+def install_bilibili_cdn_fallback() -> bool:
+    """Wrap yt-dlp's BilibiliBaseIE.extract_formats once so signed official
+    mirror backupUrls are preferred over fragile PCDN baseUrls."""
+    global _BILI_CDN_INSTALLED
+    if _BILI_CDN_INSTALLED:
+        return True
+    with _BILI_CDN_LOCK:
+        if _BILI_CDN_INSTALLED:
+            return True
+        try:
+            from yt_dlp.extractor.bilibili import BilibiliBaseIE
+        except Exception:
+            return False
+        original = getattr(BilibiliBaseIE, "extract_formats", None)
+        if not callable(original):
+            return False
+        if getattr(original, "_foilpage_cdn_wrapped", False):
+            _BILI_CDN_INSTALLED = True
+            return True
+
+        def _wrapped_extract_formats(self, play_info):
+            return original(self, _prefer_official_bilibili_cdn(play_info))
+
+        _wrapped_extract_formats._foilpage_cdn_wrapped = True  # type: ignore[attr-defined]
+        BilibiliBaseIE.extract_formats = _wrapped_extract_formats  # type: ignore[method-assign]
+        _BILI_CDN_INSTALLED = True
+        return True
+
+
 def validate_supported_url(value: str, *, allow_any_url: bool = False) -> str:
     if not isinstance(value, str) or len(value) > 4096:
         raise DownloadAdapterError("invalid_url", "链接格式无效")
@@ -755,7 +954,7 @@ def validate_supported_url(value: str, *, allow_any_url: bool = False) -> str:
             raise DownloadAdapterError("unsupported_source", "当前链接来源尚未启用")
     if parsed.username or parsed.password:
         raise DownloadAdapterError("invalid_url", "链接不能包含账号信息")
-    return parsed.geturl()
+    return normalize_platform_url(parsed.geturl())
 
 
 # yt-dlp supports external JavaScript runtimes for anti-bot challenges
@@ -834,7 +1033,10 @@ class YtDlpAdapter:
         # 正常环境透传零影响，被劫持时经 DoH 补出真实地址。
         install_dns_fallback()
 
+        url = normalize_platform_url(url)
         platform = detect_platform(url)
+        if platform == "bilibili":
+            install_bilibili_cdn_fallback()
         staging = Path(tempfile.mkdtemp(prefix=".resolve-"))
         options = {
             "format": self._format_selector(url, audio_only=False),
@@ -966,7 +1168,10 @@ class YtDlpAdapter:
             raise DownloadAdapterError("downloader_missing", "yt-dlp 未安装") from exc
         install_dns_fallback()
 
+        url = normalize_platform_url(url)
         platform = detect_platform(url)
+        if platform == "bilibili":
+            install_bilibili_cdn_fallback()
         destination = destination.resolve()
         destination.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".download-", dir=destination))
@@ -1072,7 +1277,11 @@ class YtDlpAdapter:
                     if direct_route_failure and not used_direct and urllib.request.getproxies():
                         options["proxy"] = ""
                         used_direct = True
-                    elif format_failure and not used_combined and platform in {"bilibili", "youtube"}:
+                    elif (
+                        (format_failure or (platform == "bilibili" and classified.code == "network_error"))
+                        and not used_combined
+                        and platform in {"bilibili", "youtube"}
+                    ):
                         options["format"] = "bestaudio/best" if audio_only else "best[ext=mp4]/best"
                         used_combined = True
                     elif self._is_invalid_filename_error(exc) and not used_safe_filename:

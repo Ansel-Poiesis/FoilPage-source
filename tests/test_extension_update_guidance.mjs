@@ -113,11 +113,10 @@ test('desktop shows durable pairing only and uses the installed fixed directory 
     assert.doesNotMatch(await page.locator('#browserStatus').textContent(), /在线|已连接|已更新|最新/);
     await page.getByText('首次安装与后续更新', {exact:true}).click();
     const guidance = await page.locator('#page-browser details').textContent();
-    assert.match(guidance, /加载下方固定目录/);
+    assert.match(guidance, /固定目录/);
     assert.match(guidance, /任务完成、弹窗关闭后，插件空闲重载/);
     assert.match(guidance, /版本仍不一致.*重新加载本页目录/s);
     assert.equal(await page.evaluate(() => __fixtureCalls.includes('begin_browser_pairing')), false, 'reading the guidance does not pair or update');
-    await page.locator('.browser-install-steps button').nth(0).click();
     await page.locator('#extensionDir').click();
     assert.deepEqual(await page.evaluate(() => __fixtureCallArgs.find(call => call[0] === 'open_directory')), ['open_directory',fixedPath]);
     assert.deepEqual(page.errors, []);
@@ -185,7 +184,6 @@ test('fixed-directory instructions remain accessible at 560 by 500 with long pat
     const page = await openDesktop([{value:{...paired,extension_dir:longPath}}], {theme,scale:1.25,nativeChrome:true}, {width:560,height:500});
     try {
       await page.waitForFunction(() => document.getElementById('browserStatus').textContent === '浏览器已配对');
-      await page.locator('.browser-install-steps button').nth(0).click();
       await page.locator('#page-browser summary').focus();
       await page.keyboard.press('Enter');
       assert.equal(await page.locator('#page-browser details').getAttribute('open'), '');

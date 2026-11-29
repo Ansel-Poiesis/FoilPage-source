@@ -4,7 +4,7 @@
 module.exports = function installMock(options = {}) {
       const title = '从声音到文字：如何在保留原话、例子和限定条件的前提下，让一篇很长的访谈记录变得清晰易读——完整标题不应被截断';
       const docs = Array.from({length:9}, (_,i) => ({task_id:'job:'+i,title:i ? ['一次关于创作的谈话','把课堂笔记留给未来的自己','声音里的细节与表达'][i%3] : title,status:'done',has_final:true,has_raw:true,source_path:'demo.mp4',updated_at:'2026-09-19 12:00:00',tags:['阅读','创作']}));
-      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads'};
+      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,idle_curb_minutes:15,idle_curb_mode:'standard',onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads'};
       settings.background_style = 'glow'; settings.setup_completed = false;
       // Existing suites model prior explicit consent; consent tests opt out.
       settings.terms_accepted_version = options.termsAccepted === false ? 0 : options.termsVersion ?? 2;
@@ -41,11 +41,100 @@ module.exports = function installMock(options = {}) {
         if (reply?.throws) throw new Error('fixture import rejected');
         return reply?.value ?? options.importResult ?? {ok:true,imported:1,enqueued:['fixture-job'],skipped:0,failed:0};
       };
+      let resourceState = {
+        curbed: false,
+        curb_level: '',
+        worker_running: true,
+        worker_idle_suspended: false,
+        local_api_running: true,
+        local_api_idle_suspended: false,
+        media_preview_running: false,
+        busy: false,
+        busy_reasons: [],
+        pending_curb: false,
+        pending_curb_mode: '',
+        window_minutes: 0,
+        window_remaining_seconds: 0,
+        window_mode: '',
+        curb_count: 0,
+        ...(options.resourceState || {}),
+      };
+      const resourceSnapshot = () => {
+        const idleMin = Number.isInteger(settings.idle_curb_minutes) ? settings.idle_curb_minutes : 15;
+        const idleMode = settings.idle_curb_mode === 'deep' ? 'deep' : 'standard';
+        let state = 'active', label = '正常待命', summary = idleMin > 0 ? `空闲 ${idleMin} 分钟后自动收束` : '自动收束已关闭（可在下方开启闲置收束或临时限时）';
+        if (resourceState.pending_curb) {
+          state = 'pending_curb'; label = '等待任务结束后收束';
+          summary = '当前有进行中的任务，完成后将自动释放本地服务与占用';
+        } else if (resourceState.curbed) {
+          state = 'curbed';
+          if (resourceState.curb_level === 'deep') {
+            label = '已深度收束';
+            summary = 'Worker、预览服务与本地 API 已暂停；打开窗口或点击恢复即可重新启用';
+          } else {
+            label = '已收束占用';
+            summary = 'Worker 与预览服务已休眠释放内存/显存，新转写任务会自动唤醒';
+          }
+        } else if (resourceState.window_minutes > 0) {
+          state = 'window_active'; label = '限时运行中';
+          summary = `约 ${resourceState.window_minutes} 分钟后自动收束本地服务与占用`;
+        }
+        return {
+          ...resourceState,
+          state,
+          idle_curb_minutes: idleMin,
+          idle_curb_mode: idleMode,
+          window_remaining_minutes: resourceState.window_minutes,
+          idle_remaining_seconds: idleMin > 0 && !resourceState.curbed ? idleMin * 60 : 0,
+          label,
+          summary,
+        };
+      };
       window.__MOCK__ = {
         get_product_notifications:()=>options.productNotifications || {ok:true,events:[],updates:[]},
         pick_video_scan_directory:()=>({ok:true,path:options.videoDirectory || 'D:\\Videos'}),
         open_url:(url)=>({ok:typeof url === 'string' && url.startsWith('https://github.com/Ansel-Poiesis/FoilPage-releases/releases/')}),
-        get_bootstrap:()=>({tasks,release_channel:options.releaseChannel || 'formal',settings:{...settings},launch_context:{...window.__fixtureLaunchContext},window_chrome:windowChrome,worker:{running:true,label:'Worker 运行中',meta:'large-v3（GPU）'},summary:{total:9,active:1,terminal:8,completed:8,progress:8/9}}),
+        get_bootstrap:()=>({tasks,release_channel:options.releaseChannel || 'formal',settings:{...settings},launch_context:{...window.__fixtureLaunchContext},window_chrome:windowChrome,worker:{running:resourceState.worker_running,label:resourceState.worker_running?'Worker 运行中':(resourceState.worker_idle_suspended?'Worker 已休眠':'Worker 已停止'),meta:resourceState.worker_running?'large-v3（GPU）':(resourceState.worker_idle_suspended?'已释放内存/显存，有新转写自动唤醒':'')},resources:resourceSnapshot(),summary:{total:9,active:1,terminal:8,completed:8,progress:8/9}}),
+        get_resource_status:()=>({ok:true,...resourceSnapshot()}),
+        curb_resources_now:(mode='')=>{
+          const chosen = (mode === 'deep' || mode === 'standard') ? mode : (settings.idle_curb_mode === 'deep' ? 'deep' : 'standard');
+          resourceState.window_minutes = 0; resourceState.window_remaining_seconds = 0; resourceState.window_mode = '';
+          if (options.resourceBusy) {
+            resourceState.pending_curb = true; resourceState.pending_curb_mode = chosen;
+            return {ok:true,deferred:true,...resourceSnapshot(),message:'当前有进行中的任务，将在完成后自动收束本地服务与占用'};
+          }
+          resourceState.pending_curb = false; resourceState.pending_curb_mode = '';
+          resourceState.curbed = true; resourceState.curb_level = chosen;
+          resourceState.worker_running = false; resourceState.worker_idle_suspended = true;
+          resourceState.local_api_running = chosen !== 'deep'; resourceState.local_api_idle_suspended = chosen === 'deep';
+          resourceState.curb_count += 1;
+          return {ok:true,deferred:false,...resourceSnapshot(),message:chosen==='deep'?'已深度收束：Worker 与本地 API 已暂停并释放内存，打开窗口或点击恢复即可重新启用':'已收束占用：Worker 与预览服务已休眠并回收内存，有新转写时会自动唤醒'};
+        },
+        wake_local_services:()=>{
+          resourceState.curbed = false; resourceState.curb_level = '';
+          resourceState.pending_curb = false; resourceState.pending_curb_mode = '';
+          resourceState.window_minutes = 0; resourceState.window_remaining_seconds = 0; resourceState.window_mode = '';
+          resourceState.worker_running = true; resourceState.worker_idle_suspended = false;
+          resourceState.local_api_running = true; resourceState.local_api_idle_suspended = false;
+          return {ok:true,woke_worker:true,woke_local_api:true,...resourceSnapshot(),message:'本地服务已恢复正常待命'};
+        },
+        arm_service_window:(minutes,mode='')=>{
+          if (!Number.isInteger(minutes) || (minutes !== 0 && (minutes < 5 || minutes > 480))) {
+            return {ok:false,error:'限时时长需在 5–480 分钟之间'};
+          }
+          if (minutes === 0) {
+            resourceState.window_minutes = 0; resourceState.window_remaining_seconds = 0; resourceState.window_mode = '';
+            resourceState.pending_curb = false; resourceState.pending_curb_mode = '';
+            return {ok:true,...resourceSnapshot(),message:'已取消限时收束'};
+          }
+          const chosen = (mode === 'deep' || mode === 'standard') ? mode : (settings.idle_curb_mode === 'deep' ? 'deep' : 'standard');
+          resourceState.curbed = false; resourceState.curb_level = '';
+          resourceState.pending_curb = false; resourceState.pending_curb_mode = '';
+          resourceState.worker_running = true; resourceState.worker_idle_suspended = false;
+          resourceState.local_api_running = true; resourceState.local_api_idle_suspended = false;
+          resourceState.window_minutes = minutes; resourceState.window_remaining_seconds = minutes * 60; resourceState.window_mode = chosen;
+          return {ok:true,...resourceSnapshot(),message:`已开启限时运行：将在 ${minutes} 分钟后自动收束本地服务与占用`};
+        },
         get_settings:()=>({...settings}),
         get_agent_activity:()=>options.agentActivity || {ok:true,enabled:true,last_saved_at:null,last_revision:'fixture',records:[]},
         get_video_scan_status:()=>({ok:true,scan:options.videoScan || {running:false,state:'ready',revision:1}}),
@@ -64,6 +153,7 @@ module.exports = function installMock(options = {}) {
         minimize_window:()=>({ok:true}),
         toggle_maximize_window:()=>{windowChrome.maximized=!windowChrome.maximized;return {ok:true,maximized:windowChrome.maximized};},
         hide_window:()=>({ok:true}),
+        start_window_resize:edge=>({ok:['n','s','e','w','nw','ne','sw','se'].includes(edge)}),
         get_downloaded_videos:async()=>{
           if (options.videoDelay) await new Promise(resolve=>setTimeout(resolve,options.videoDelay));
           return options.videosFail ? {ok:false,error:'读取视频失败'} : {ok:true,items:videoItems.slice(),total:videoItems.length};
@@ -77,6 +167,25 @@ module.exports = function installMock(options = {}) {
           if(index>=0 && videoItems[index].deletable===false) return {ok:false,error:'视频仍被活动任务使用'};
           const item=index>=0 ? videoItems.splice(index,1)[0] : null;
           return {ok:true,message:item?.delete_label==='移除记录'?'记录已移除':'视频已删除',items:videoItems.slice()};
+        },
+        remove_missing_videos:async()=>{
+          const before=videoItems.length;
+          for(let i=videoItems.length-1;i>=0;i--){
+            if(videoItems[i].available!==true && videoItems[i].deletable!==false) videoItems.splice(i,1);
+          }
+          const removed=before-videoItems.length;
+          return {ok:true,removed,skipped:0,items:videoItems.slice(),tasks,message:removed?`已清理 ${removed} 条失效视频记录（文本库与任务已保留）`:'没有可清理的失效视频记录'};
+        },
+        relink_video:async(id,candidatePath)=>{
+          const item=videoItems.find(entry=>entry.id===id);
+          if(!item) return {ok:false,error:'媒体记录不存在'};
+          item.available=true; item.source_path=candidatePath; item.delete_label='从视频库移除';
+          return {ok:true,media_id:id,new_path:candidatePath,items:videoItems.slice(),tasks,message:'已重新关联原视频文件'};
+        },
+        transcribe_video:async id=>{
+          const item=videoItems.find(entry=>entry.id===id);
+          if(!item || item.available!==true) return {ok:false,error:'视频文件已移走或不存在，无法转写'};
+          return {ok:true,created:['job:from-'+id],skipped:0,already:false,tasks};
         },
         get_video_preview:async id=>{
           if(options.previewDelay) await new Promise(resolve=>setTimeout(resolve,options.previewDelay));
@@ -177,6 +286,16 @@ module.exports = function installMock(options = {}) {
     delete_model: () => ({ok:false}),
     open_dir: () => ({ok:true}),
     batch_agent_translate: () => ({ok:false,error:'测试不会调用模型'}),
+    distill_text: async (id, mode = 'essence', targetChars = 0) => ({ok: true, started: true, run_id: 'a'.repeat(24), task_id: id, mode, target_chars: targetChars}),
+    get_distill_status: () => ({running: false, status: '', has_distill: false}),
+    batch_transcribe_videos: (ids = []) => ({ok: ids.length > 0, created: ids.map(id => 'job:' + id), skipped: 0, failed: 0, tasks: [], message: `已加入转写队列 ${ids.length} 条`}),
+    batch_delete_videos: (ids = []) => {
+      const set = new Set(ids);
+      videoItems = videoItems.filter(item => !set.has(item.id));
+      return {ok: ids.length > 0, removed: ids.length, skipped: 0, errors: [], items: structuredClone(videoItems), tasks: []};
+    },
+    export_documents_zip: (_ids, destPath) => ({ok: true, path: destPath || 'C:\\fixture\\foilpage-docs.zip', count: 1}),
+    download_and_launch_update: () => ({ok: true, path: 'C:\\Temp\\FoilPage-Setup.exe', verified: true}),
     get_subscription_contract: async () => {
       const reply = options.contractReplies?.[contractRequest++];
       if (reply) {
@@ -254,6 +373,7 @@ module.exports = function installMock(options = {}) {
       : {ok:true, login_token:'login-google-fixture', auth_url:'https://accounts.google.com/o/oauth2/v2/auth?client_id=x'},
     google_login_cancel:()=>({ok:true,status:'cancelled'}),
     web_login_start:()=>({ok:true,status:'pending',expires_in_seconds:600}),
+    web_login_reopen:()=>({ok:true}),
     web_login_cancel:()=>({ok:true}),
     web_login_poll:()=>{
       if(options.webLoginPending)return{ok:true,status:'pending'};

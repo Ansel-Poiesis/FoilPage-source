@@ -142,3 +142,36 @@ def test_wrong_session_proof_cannot_install_new_account_or_entitlements(tmp_path
     assert bridge.web_login_poll()['status'] == 'bad_license'
     assert controller.settings['account_login_token'] == 'old-session'
     assert controller.settings['credit_balance'] == 498
+
+
+def test_web_login_reopen_uses_validated_url_and_handles_device_limit(tmp_path, monkeypatch):
+    bridge, controller, opened, _ = setup_bridge(tmp_path, monkeypatch)
+    assert bridge.web_login_reopen()['ok'] is False
+    bridge.web_login_start()
+    assert bridge.web_login_reopen() == {'ok': True}
+    assert opened == [URL + '&port=18765', URL + '&port=18765']
+    bridge._account_request = lambda *_args: {
+        'ok': False, 'status': 'device_limit',
+        'management_token': 'manage-web-test',
+        'account': {'device_management_only': True, 'devices': [{'device_id': 'old-dev', 'label': 'Old PC'}]},
+    }
+    res = bridge.web_login_poll()
+    assert res['status'] == 'device_limit'
+    assert bridge._web_login_pending is None
+    assert bridge.web_login_reopen()['ok'] is False
+
+
+def test_web_login_accepts_keeppoiesis_origin(tmp_path, monkeypatch):
+    keep_url = 'https://foilpage.keeppoiesis.com/app.html#desktop-login=' + REQUEST
+    bridge, _, opened, _ = setup_bridge(tmp_path, monkeypatch)
+    orig = bridge._account_request
+
+    def keep_req(base, path, payload):
+        res = orig(base, path, payload)
+        if path.endswith('/start'):
+            res = {**res, 'authorize_url': keep_url}
+        return res
+
+    bridge._account_request = keep_req
+    assert bridge.web_login_start() == {'ok': True, 'status': 'pending', 'expires_in_seconds': 600}
+    assert opened == [keep_url + '&port=18765']

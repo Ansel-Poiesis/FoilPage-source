@@ -156,7 +156,7 @@ def _known_output_contents(entry: Path, job_id: str, cleared: bool, *, process_o
             stems.add(stem)
             process_files.update(stem + suffix for suffix in ("_manifest.json", "_segments.json", ".srt", ".vtt"))
             allowed.update(stem + suffix for suffix in ("_raw.md", "_raw.txt", ".md", ".txt"))
-            for key in ("raw_path", "final_path", "segments_path", "translation_path", "translation_segments_path"):
+            for key in ("raw_path", "final_path", "segments_path", "translation_path", "translation_segments_path", "distill_path"):
                 value = info.get(key)
                 if isinstance(value, str) and Path(value).suffix.lower() in {".md", ".txt", ".json"}:
                     allowed.add(Path(value).name)
@@ -171,7 +171,9 @@ def _known_output_contents(entry: Path, job_id: str, cleared: bool, *, process_o
         elif path.name not in allowed and not (stems and re.fullmatch(
             r".+\.foilpage-(?:[a-f0-9]{24}|[a-f0-9]{32})\.md", path.name
         )) and not any(
-            re.fullmatch(re.escape(stem) + r"_译文_[a-z]{2}(?:\.[a-f0-9]{24}|\.[a-f0-9]{32})?(?:\.md|\.segments\.json)", path.name) for stem in stems
+            re.fullmatch(re.escape(stem) + r"_译文_[a-z]{2}(?:\.[a-f0-9]{24}|\.[a-f0-9]{32})?(?:\.md|\.segments\.json)", path.name)
+            or re.fullmatch(re.escape(stem) + r"_精简(?:\.[a-f0-9]{24}|\.[a-f0-9]{32})?\.md", path.name)
+            for stem in stems
         ):
             return False
     return True
@@ -180,7 +182,7 @@ def _known_output_contents(entry: Path, job_id: str, cleared: bool, *, process_o
 def _registered_text_missing(job: dict, manifest: dict, directory: Path) -> bool:
     paths = {
         Path(record[key]).expanduser() for record in (job, manifest)
-        for key in ("raw_path", "final_path", "translation_path", "translation_segments_path") if record.get(key)
+        for key in ("raw_path", "final_path", "translation_path", "translation_segments_path", "distill_path") if record.get(key)
     }
     for path in paths:
         if not path.is_absolute() or path.parent.resolve() != directory:

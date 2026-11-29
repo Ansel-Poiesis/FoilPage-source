@@ -17,7 +17,6 @@ from typing import Any
 from app.agent_operations import AgentOperations, ApplicationOperationError
 
 from engine.account_access import AccountLoginRequired
-from engine.account_access import require_account_access
 from engine.agent_protocol import (
     AGENT_MAX_BODY_BYTES, AGENT_MAX_TEXT_BYTES, AGENT_MAX_CURSOR_CHARS, AGENT_PROTOCOL_VERSION,
     DocumentRevisionConflict, DocumentTooLargeError, DocumentUnavailableError,
@@ -287,8 +286,6 @@ class AgentControl:
                     task_id[4:], **{key: value for key, value in params.items() if key != "task_id"},
                 )
                 return {"task_id": task_id, **value}
-        if method == "tasks.retry":
-            require_account_access(dict(self.controller.settings), self.controller.settings_store.base_dir)
         if task_id.startswith("job:"):
             with self.controller.media_action_lock:
                 self._job(task_id)

@@ -232,28 +232,55 @@ class AccountBridgeMixin:
             return {'ok':False,'error':result.get('error') or '网页授权暂不可用'}
         poll = result.get('session_id')
         request_id = result.get('request_id')
-        expected_url = 'https://foilpage.early-snipe-7202.chatgpt.site/app.html#desktop-login=' + str(request_id)
+        allowed_urls = tuple(
+            f'{origin}/app.html#desktop-login={request_id}'
+            for origin in (
+                'https://foilpage.keeppoiesis.com',
+                'https://foilpage.early-snipe-7202.chatgpt.site',
+            )
+        )
+        authorize_url = result.get('authorize_url')
         if (not isinstance(poll,str) or not re.fullmatch(r'poll-[a-f0-9]{64}',poll)
                 or not isinstance(request_id,str) or not re.fullmatch(r'desktop-[a-f0-9]{64}',request_id)
                 or result.get('automatic') is not True
-                or result.get('authorize_url') != expected_url):
+                or authorize_url not in allowed_urls):
             return {'ok':False,'error':'网页授权请求无效，请重试'}
         with self._lock:
             applied = self._save_pending_account_login({'login_token':poll},base,session,pending,revision)
+            open_url = authorize_url + '&port=' + str(port)
             attempt = {'base':base,'session_id':poll,'device_id':device,'session':session,'revision':self._account_revision,
-                       'request_id':request_id,'approval_token':approval,'expires_at':time.monotonic()+600}
+                       'request_id':request_id,'approval_token':approval,'authorize_open_url':open_url,'expires_at':time.monotonic()+600}
             if applied.get('ok'):
                 self._web_login_pending = attempt
         if not applied.get('ok'):
             self._account_request(base,'/v1/auth/desktop/cancel',{'session_id':poll,'device_id':device})
             return applied
         try:
-            if webbrowser.open(expected_url + '&port=' + str(port)) is False:
+            if webbrowser.open(open_url) is False:
                 raise RuntimeError('browser unavailable')
         except Exception:
             self._cancel_web_login(attempt)
             return {'ok':False,'error':'未能打开浏览器，请重试'}
         return {'ok':True,'status':'pending','expires_in_seconds':600}
+
+    def web_login_reopen(self) -> dict:
+        """Reopen the active validated web authorization URL in the system browser."""
+        import time
+        import webbrowser
+
+        with self._lock:
+            attempt = getattr(self, '_web_login_pending', None)
+            if not attempt or not self._web_login_current(attempt) or time.monotonic() >= attempt['expires_at']:
+                return {'ok': False, 'error': '登录请求已失效，请重新发起登录'}
+            open_url = str(attempt.get('authorize_open_url') or '')
+        if not open_url:
+            return {'ok': False, 'error': '登录链接不可用，请重新发起登录'}
+        try:
+            if webbrowser.open(open_url) is False:
+                raise RuntimeError('browser unavailable')
+        except Exception:
+            return {'ok': False, 'error': '未能打开浏览器，请检查系统默认浏览器设置'}
+        return {'ok': True}
 
     def _web_login_proof(self, request_id: str) -> dict:
         """Only the exact official web origin may obtain this pending local proof."""
@@ -284,6 +311,14 @@ class AccountBridgeMixin:
         if result.get('ok') is True and result.get('status') == 'pending':
             return {'ok':True,'status':'pending'}
         if result.get('ok') is not True:
+            if isinstance(result, dict) and result.get('status') == 'device_limit':
+                self._web_login_pending = None
+                return self._remember_device_management(
+                    result, base=attempt['base'],
+                    expected_session=attempt['session'],
+                    expected_pending=attempt['session_id'],
+                    expected_revision=attempt['revision'],
+                )
             return {'ok':False,'status':result.get('status') or 'error','error':result.get('error') or '网页登录未完成'}
         applied = self._apply_remote_account(result,expected_session=attempt['session'],expected_pending=attempt['session_id'],
             expected_base=attempt['base'],expected_revision=attempt['revision'],expected_profile_revision=profile_revision)

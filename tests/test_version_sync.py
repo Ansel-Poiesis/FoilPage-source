@@ -19,7 +19,7 @@ def test_current_checkout_markers_are_consistent():
 
 
 def test_channel_transition_and_fixed_resource_drift(tmp_path):
-    for relative in ("README.md", "package.json", "package-lock.json",
+    for relative in ("README.md", "README.en.md", "package.json", "package-lock.json",
                      "app/bridge.py", "app/webview_ui/js/app.js", "app/webview_ui/js/settings.js",
                      "app/webview_ui/index.html", "browser-extension/manifest.json",
                      "browser-extension/content.js", "browser-extension/content-main-hook.js",
@@ -31,6 +31,9 @@ def test_channel_transition_and_fixed_resource_drift(tmp_path):
     versioning.synchronize(tmp_path, "1.2.0", "test", write=True)
     assert 'RELEASE_CHANNEL = "test"' in (tmp_path / "app/bridge.py").read_text(encoding="utf-8")
     assert "源码版本 **1.2.0**" in (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "FoilPage-Setup-1.2.0.exe" in (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "Source version **1.2.0**" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
+    assert "FoilPage-Setup-1.2.0.exe" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
     assert json.loads((tmp_path / "package.json").read_text(encoding="utf-8"))["version"] == "1.2.0"
     assert json.loads((tmp_path / "package-lock.json").read_text(encoding="utf-8"))["version"] == "1.2.0"
     assert json.loads((tmp_path / "package-lock.json").read_text(encoding="utf-8"))["packages"][""]["version"] == "1.2.0"

@@ -18,7 +18,7 @@ function pairingAction(configured) {
 }
 
 function pairingHint(configured) {
-  return `请在桌面连接页点击「${pairingAction(configured)}」，再回来连接。`;
+  return `在桌面端「浏览器」页点击「${pairingAction(configured)}」，再回来点「连接 FoilPage」即可完成配对。`;
 }
 
 function showOpenAction(desktopRunning) {
@@ -32,7 +32,10 @@ function showConnectionRecovery(message, desktopRunning, needsPairing = false) {
   $("#connectionPanel").hidden = false;
   $("#connectionHeading").textContent = needsPairing ? "在桌面端确认连接" : "恢复桌面连接";
   $("#message").textContent = message;
-  $("#connect").textContent = needsPairing ? "连接 FoilPage" : "检查连接";
+  const connectBtn = $("#connect");
+  connectBtn.textContent = needsPairing ? "连接 FoilPage" : "检查连接";
+  connectBtn.classList.toggle("action-primary", needsPairing);
+  $("#openApp").classList.toggle("action-primary", !needsPairing);
   showOpenAction(desktopRunning);
 }
 
@@ -134,12 +137,24 @@ async function detectCurrentPage() {
       return;
     }
     currentPageKey = pageKey;
-    const isBili = /^https:\/\/(www\.)?bilibili\.com\/video\//i.test(url);
+    const isBili = /^https:\/\/(www\.)?bilibili\.com\/(video|bangumi\/play|list|medialist\/play)\//i.test(url);
     const isDouyin = /^https:\/\/(www\.)?douyin\.com\/(video|share\/video)\//i.test(url);
     // YouTube 与 content-youtube.js 的 videoIdFromLocation 保持同一页面集合。
     const isYoutube = /^https:\/\/(www\.|m\.)?youtube\.com\/watch/i.test(url)
       || /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{6,}/i.test(url);
     const platform = isBili ? "B 站" : isDouyin ? "抖音" : isYoutube ? "YouTube" : "";
+    let submitUrl = url;
+    if (isBili) {
+      try {
+        const parsed = new URL(url);
+        if (/^\/(?:list|medialist\/play)\//i.test(parsed.pathname)) {
+          const bvid = String(parsed.searchParams.get("bvid") || "").match(/^BV[0-9A-Za-z]{10}$/)?.[0] || "";
+          const aid = String(parsed.searchParams.get("aid") || parsed.searchParams.get("oid") || "").trim();
+          if (bvid) submitUrl = `https://www.bilibili.com/video/${bvid}`;
+          else if (/^\d{4,}$/.test(aid)) submitUrl = `https://www.bilibili.com/video/av${aid}`;
+        }
+      } catch { /* keep original url */ }
+    }
     $("#pagePlatform").textContent = platform;
     $("#pagePlatform").hidden = !platform;
     $("#pageActions").hidden = !platform;
@@ -172,7 +187,7 @@ async function detectCurrentPage() {
       // B 站走本地 yt-dlp 轨，不需要这一步。
       const begin = (mediaUrl, playUrl = "", mediaCandidates = []) => chrome.runtime.sendMessage({
         type: "shengjian-page-submit",
-        url,
+        url: submitUrl,
         mediaUrl,
         playUrl, mediaCandidates, title,
         transcribe,
@@ -199,7 +214,7 @@ async function detectCurrentPage() {
         });
       };
       // 已下载的文件需要确认重下，进行中的下载仍可追加转写。
-      chrome.runtime.sendMessage({ type: "shengjian-check-existing", url }, (check) => {
+      chrome.runtime.sendMessage({ type: "shengjian-check-existing", url: submitUrl }, (check) => {
         if (chrome.runtime.lastError || !check?.ok) { startBegin(); return; }
         if (check.active && (!transcribe || check.activeTranscribing)) {
           restore();

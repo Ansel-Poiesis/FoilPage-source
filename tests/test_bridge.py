@@ -879,7 +879,7 @@ class TestBrowserPairing:
         bridge = Bridge(controller, worker, store, window_provider=lambda: None, on_quit=lambda: None)
         result = bridge.download_from_url("https://www.bilibili.com/video/BV1abc")
         assert result["ok"] is False
-        assert "本地 API" in result["error"]
+        assert "本地下载服务" in result["error"]
 
 
 def test_download_done_shows_downloaded_text():

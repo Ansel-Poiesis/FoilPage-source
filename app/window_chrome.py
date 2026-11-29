@@ -63,6 +63,18 @@ class MONITORINFO(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
 
 
+RESIZE_EDGE_HITS = {
+    "w": 10,   # HTLEFT
+    "e": 11,   # HTRIGHT
+    "n": 12,   # HTTOP
+    "nw": 13,  # HTTOPLEFT
+    "ne": 14,  # HTTOPRIGHT
+    "s": 15,   # HTBOTTOM
+    "sw": 16,  # HTBOTTOMLEFT
+    "se": 17,  # HTBOTTOMRIGHT
+}
+
+
 def resize_hit(x: int, y: int, width: int, height: int, border: int = 8) -> int:
     left, right, top, bottom = x < border, x >= width - border, y < border, y >= height - border
     if top:
@@ -70,6 +82,27 @@ def resize_hit(x: int, y: int, width: int, height: int, border: int = 8) -> int:
     if bottom:
         return 16 if left else 17 if right else 15
     return 10 if left else 11 if right else 1
+
+
+def begin_window_resize(hwnd: int, edge: str) -> bool:
+    """Start a native OS edge/corner resize loop from a WebView2 pointerdown."""
+    hit = RESIZE_EDGE_HITS.get(str(edge or "").strip().lower())
+    if os.name != "nt" or not hwnd or not hit:
+        return False
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.IsZoomed.argtypes = [wintypes.HWND]
+    user.ReleaseCapture.argtypes = []
+    user.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.PostMessageW.restype = wintypes.BOOL
+    if user.IsZoomed(hwnd):
+        return False
+    pt = POINT()
+    lparam = 0
+    if user.GetCursorPos(ctypes.byref(pt)):
+        lparam = (pt.x & 0xFFFF) | ((pt.y & 0xFFFF) << 16)
+    user.ReleaseCapture()
+    return bool(user.PostMessageW(hwnd, 0x00A1, hit, lparam))  # WM_NCLBUTTONDOWN
 
 
 def install_resize_frame(hwnd: int):

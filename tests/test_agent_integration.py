@@ -25,7 +25,6 @@ import anyio
 
 from test_agent_security import (agent_app, add_job, result, TASK_ID, JOB_ID,  # noqa: F401 — agent_app 是 pytest 夹具，符号须在本模块可见
                                  LOCAL_TOKEN, PRIVATE_SENTINELS, agent_bearer)
-from account_auth_fixtures import grant_account
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,18 +112,15 @@ def test_real_cli_body_and_metadata_edit_respect_independent_cas_and_stale_confl
     assert result(agent_app, "documents.metadata", {"task_id": TASK_ID})["title"] == "后台标题"
 
 
-def test_real_cli_retry_command_retains_verified_account_gate_but_does_not_run_engine(agent_app):
+def test_real_cli_retry_command_allows_guest_local_requeue_without_running_engine(agent_app):
     add_job(agent_app.controller, status="failed", attempts=2)
-    before = agent_app.controller.queue.get_job(JOB_ID)
-    code, gate = cli(agent_app, "tasks", "retry", TASK_ID)
-    assert code == 2 and gate["error"]["code"] == "login_required"
-    assert agent_app.controller.queue.get_job(JOB_ID) == before
-    agent_app.controller.settings = grant_account(agent_app.store, agent_app.store.base_dir)
-    code, accepted = cli(agent_app, "tasks", "retry", TASK_ID, "--allow-processing")
+    code, accepted = cli(agent_app, "tasks", "retry", TASK_ID)
     assert code == 0 and accepted["result"]["status"] == "queued"
     current = agent_app.controller.queue.get_job(JOB_ID)
-    assert current["attempts"] == 2 and current["max_attempts"] == 3
+    assert current["status"] == "queued" and current["attempts"] == 2 and current["max_attempts"] == 3
     assert len(agent_app.controller.queue.list_jobs()) == 1
+    code, duplicate = cli(agent_app, "tasks", "retry", TASK_ID, "--allow-processing")
+    assert code == 2 and duplicate["error"]["code"] == "invalid_state"
 
 
 def test_real_cli_rejects_path_id_and_keeps_private_arguments_out_of_error(agent_app):
@@ -222,7 +218,7 @@ def test_official_sdk_modern_handshake_can_opt_into_readonly_tools(agent_app):
     assert target.read_text(encoding="utf-8") == "原始测试正文"
 
 
-def test_official_sdk_full_scope_cas_and_metadata_retains_processing_login_gate(agent_app):
+def test_official_sdk_full_scope_cas_and_metadata_enforces_state_rules(agent_app):
     target = add_job(agent_app.controller)
     async def exercise(session):
         tools = (await session.list_tools()).tools
@@ -243,20 +239,20 @@ def test_official_sdk_full_scope_cas_and_metadata_retains_processing_login_gate(
             "expected_revision": metadata["revision"], "title": "MCP 标题", "tags": ["测试"], "category": "后台"}))
         assert changed["title"] == "MCP 标题" and changed["tags"] == ["测试"]
         retry = await session.call_tool("retry_task", {"task_id": TASK_ID})
-        assert retry.is_error is True and "login_required" in str(retry.content)
+        assert retry.is_error is True and "invalid_state" in str(retry.content)
     modern_session(agent_app, [], exercise)
     assert target.read_text(encoding="utf-8") == "MCP 中文编辑"
 
 
-def test_official_sdk_processing_tool_retains_login_gate_and_queue_state(agent_app):
+def test_official_sdk_processing_tool_allows_guest_local_retry_and_preserves_attempts(agent_app):
     add_job(agent_app.controller, status="failed", attempts=2)
-    before = agent_app.controller.queue.get_job(JOB_ID)
     async def exercise(session):
         assert {tool.name for tool in (await session.list_tools()).tools} == READ_TOOLS | WRITE_TOOLS
-        reply = await session.call_tool("retry_task", {"task_id": TASK_ID})
-        assert reply.is_error is True and "login_required" in str(reply.content)
+        reply = tool_value(await session.call_tool("retry_task", {"task_id": TASK_ID}))
+        assert reply["status"] == "queued"
     modern_session(agent_app, ["--allow-write", "--allow-processing"], exercise)
-    assert agent_app.controller.queue.get_job(JOB_ID) == before
+    current = agent_app.controller.queue.get_job(JOB_ID)
+    assert current["status"] == "queued" and current["attempts"] == 2 and current["max_attempts"] == 3
 
 
 @contextmanager

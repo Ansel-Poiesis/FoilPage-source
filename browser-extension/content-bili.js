@@ -11,16 +11,89 @@
   if (window.top !== window) return;
 
   const VIDEO_PATH = /^\/(?:video|bangumi\/play)\/([A-Za-z0-9]+)/;
+  const LIST_PATH = /^\/(?:list|medialist\/play)\//;
+  const BVID_RE = /\b(BV[0-9A-Za-z]{10})\b/;
   const PILL_CLASS = "shengjian-bili-pill";
 
-  function videoIdFromLocation() {
-    const m = location.pathname.match(VIDEO_PATH);
+  function extractBvidFromText(value) {
+    const m = String(value || "").match(BVID_RE);
     return m ? m[1] : "";
   }
 
+  function videoIdFromListDom() {
+    // 收藏夹/稍后再看/合集「播放全部」首集刚进入时 URL 可能尚未写入 ?bvid=，
+    // 按优先级从 canonical/og:url、当前激活播单项、标题区链接提取当前 BV 号。
+    try {
+      const canonical = document.querySelector?.('link[rel="canonical"]')?.getAttribute?.("href")
+        || document.querySelector?.('meta[property="og:url"]')?.getAttribute?.("content")
+        || "";
+      const fromMeta = extractBvidFromText(canonical);
+      if (fromMeta) return fromMeta;
+
+      const activeSelectors = [
+        ".action-list-item.action-list-item-active",
+        ".action-list-item[class*='active']",
+        "[class*='action-list-item'][class*='active']",
+        ".action-list-inner .active",
+        ".video-pod__item.active",
+        ".playlist-item.active",
+        ".list-item.active",
+        "[data-key^='BV'].active",
+        "[data-bvid].active",
+      ];
+      for (const selector of activeSelectors) {
+        const el = document.querySelector?.(selector);
+        if (!el) continue;
+        const attrId = extractBvidFromText(
+          el.getAttribute?.("data-key") || el.getAttribute?.("data-bvid")
+          || el.dataset?.key || el.dataset?.bvid || "",
+        );
+        if (attrId) return attrId;
+        const aidAttr = String(el.getAttribute?.("data-aid") || el.dataset?.aid || "").trim();
+        if (/^\d{4,}$/.test(aidAttr)) return `av${aidAttr}`;
+        const link = el.querySelector?.('a[href*="/video/BV"]') || (el.matches?.('a[href*="/video/BV"]') ? el : null);
+        const linkId = extractBvidFromText(link?.getAttribute?.("href") || link?.href || "");
+        if (linkId) return linkId;
+      }
+
+      const infoLink = document.querySelector?.(
+        '.video-info-container a[href*="/video/BV"], .video-info-title a[href*="/video/BV"], .left-container-under-player a[href*="/video/BV"]',
+      );
+      if (infoLink) {
+        const infoId = extractBvidFromText(infoLink.getAttribute?.("href") || infoLink.href || "");
+        if (infoId) return infoId;
+      }
+    } catch {
+      /* ignore DOM probe errors in minimal test sandboxes */
+    }
+    return "";
+  }
+
+  function videoIdFromLocation() {
+    const pathname = String(location.pathname || "");
+    const m = pathname.match(VIDEO_PATH);
+    if (m) return m[1];
+    if (LIST_PATH.test(pathname)) {
+      try {
+        const params = new URLSearchParams(String(location.search || ""));
+        const bvid = extractBvidFromText(params.get("bvid") || "");
+        if (bvid) return bvid;
+        const aid = String(params.get("aid") || params.get("oid") || "").trim();
+        if (/^\d{4,}$/.test(aid)) return `av${aid}`;
+      } catch {
+        /* ignore malformed search */
+      }
+      return videoIdFromListDom();
+    }
+    return "";
+  }
+
   function canonicalUrl(videoId) {
-    // 番剧页 canonical 是 bangumi，保持用户当前 URL 即可；普通视频统一为
-    // /video/BVxxx 形态，方便后端 detect_platform。
+    // 普通视频与收藏夹/稍后再看/合集播单中提取到的 BV/av 号统一规范为
+    // /video/<id>，确保后端精准下载当前单集而非误拉整个播单。
+    if (/^(?:BV[0-9A-Za-z]+|av\d+)$/i.test(String(videoId || ""))) {
+      return `${location.origin}/video/${videoId}`;
+    }
     if (location.pathname.startsWith("/video/")) {
       return `${location.origin}/video/${videoId}`;
     }
@@ -28,6 +101,17 @@
   }
 
   function pageTitle() {
+    if (LIST_PATH.test(String(location.pathname || ""))) {
+      try {
+        const heading = document.querySelector?.(
+          "h1.video-title, .video-info-title-inner, .video-title, .playlist-video-title",
+        );
+        const hText = String(heading?.textContent || "").trim();
+        if (hText) return hText.slice(0, 240);
+      } catch {
+        /* fallback to document.title */
+      }
+    }
     return String(document.title || "")
       .replace(/\s*_哔哩哔哩_bilibili\s*$/u, "")
       .replace(/\s*-\s*哔哩哔哩\s*$/u, "")
@@ -51,6 +135,8 @@
   }
 
   function pillMount() {
+    const floatingHost = document.querySelector('.shengjian-bili-host.fallback-floating');
+    if (floatingHost) return floatingHost;
     const player = findPlayerMount();
     if (!player) return null;
     const controls = document.querySelector('.shengjian-bili-host.above-player');
@@ -234,7 +320,7 @@
     button.type = "button";
     button.className = "shengjian-bili-button";
     button.title = action === "download" ? "用 FoilPage 下载当前视频" : "用 FoilPage 下载并转写当前视频";
-    button.setAttribute("aria-label", button.title);
+    button.setAttribute?.("aria-label", button.title);
     button.dataset.shengjianAction = action;
     const icon = document.createElement("span");
     icon.className = "shengjian-bili-glyph";
@@ -318,7 +404,7 @@
     // 只选择播放器的外层容器。过去的通配选择器会命中播放器内部的
     // 控件节点，导致工具条被插入进视频层并覆盖进度条。
     const candidates = Array.from(document.querySelectorAll(
-      "#bilibili-player, #bilibiliPlayer, #playerWrap, .bpx-player-container"
+      "#bilibili-player, #bilibiliPlayer, #playerWrap, .player-wrap, .bpx-player-container"
     ));
     return candidates.find((el) => {
       const rect = el.getBoundingClientRect?.();
@@ -327,53 +413,94 @@
   }
 
   function ensureControls() {
-    if (!videoIdFromLocation()) return false;
+    const videoId = videoIdFromLocation();
+    if (!videoId) return false;
     const player = findPlayerMount();
-    if (!player?.parentElement) return false;
-    const bottom = player.querySelector('.bpx-player-control-bottom');
-    const left = bottom?.querySelector('.bpx-player-control-bottom-left');
-    const right = bottom?.querySelector('.bpx-player-control-bottom-right');
-    const lr = left?.getBoundingClientRect();
-    const rr = right?.getBoundingClientRect();
-    const br = bottom?.getBoundingClientRect();
-    // Only occupy measured free space between native controls, below the
-    // seek bar. The host inherits the native control bar's auto-hide state.
-    const gap = lr && rr && br && br.width > 0 && rr.left - lr.right >= 148;
     let host = document.querySelector(".shengjian-bili-host");
     if (!host) {
       host = document.createElement("div");
       host.className = "shengjian-bili-host";
     }
-    if (!host.querySelector(".shengjian-bili-button[data-shengjian-action='download']")) {
-      host.append(makeButton("download", "下载", "↓"));
+    if (!host.querySelector?.(".shengjian-bili-button[data-shengjian-action='download']")) {
+      host.append?.(makeButton("download", "下载", "↓"));
     }
-    if (!host.querySelector(".shengjian-bili-button[data-shengjian-action='transcribe']")) {
-      host.append(makeButton("transcribe", "转写", "文"));
+    if (!host.querySelector?.(".shengjian-bili-button[data-shengjian-action='transcribe']")) {
+      host.append?.(makeButton("transcribe", "转写", "文"));
     }
     const pill = findPill();
+    if (!player?.parentElement) {
+      // 播放器容器尚未挂载或结构改版时，在视频/播单页保留固定浮动入口，
+      // 播放器就绪后下一次同步会自动迁回原位。
+      const body = document.body || document.documentElement;
+      if (!body) return false;
+      if (host.parentElement !== body) body.append?.(host);
+      host.className = "shengjian-bili-host fallback-floating";
+      host.style?.removeProperty?.("left");
+      host.style?.removeProperty?.("width");
+      host.style?.removeProperty?.("margin-left");
+      return true;
+    }
+    const bottom = player.querySelector(".bpx-player-control-bottom");
+    const left = bottom?.querySelector(".bpx-player-control-bottom-left");
+    const right = bottom?.querySelector(".bpx-player-control-bottom-right");
+    const lr = left?.getBoundingClientRect();
+    const rr = right?.getBoundingClientRect();
+    const br = bottom?.getBoundingClientRect();
+    const bottomStyle = bottom && typeof getComputedStyle === "function" ? getComputedStyle(bottom) : null;
+    const bottomUsable = Boolean(bottomStyle) && bottomStyle.display !== "none" && bottomStyle.visibility !== "hidden";
+    const candidateLeft = rr && br ? Math.round(rr.left - br.left - 136) : -1;
+    // Only occupy measured free space between native controls, below the
+    // seek bar. Guard against zero-width / pre-layout transient rects.
+    const gap = Boolean(
+      bottomUsable && lr && rr && br
+      && br.width > 0 && br.height > 0 && lr.width > 0 && rr.width > 0
+      && rr.left - lr.right >= 148
+      && candidateLeft >= Math.round(lr.right - br.left) + 6,
+    );
     if (gap) {
       if (pill?.parentElement === host) player.parentElement.insertBefore(pill, player);
       if (host.parentElement !== bottom) bottom.insertBefore(host, right);
-      host.className = 'shengjian-bili-host in-controls';
-      host.style.removeProperty('width');
-      host.style.removeProperty('margin-left');
-      if (getComputedStyle(bottom).position === 'static') bottom.style.position = 'relative';
-      host.style.left = Math.round(rr.left - br.left - 136) + 'px';
+      host.className = "shengjian-bili-host in-controls";
+      host.style.removeProperty("width");
+      host.style.removeProperty("margin-left");
+      if (bottomStyle?.position === "static") bottom.style.position = "relative";
+      host.style.left = candidateLeft + "px";
     } else {
       if (host.parentElement !== player.parentElement || host.nextElementSibling !== player) player.parentElement.insertBefore(host, player);
       if (pill?.parentElement === player.parentElement) host.prepend(pill);
-      host.className = 'shengjian-bili-host above-player';
-      host.style.removeProperty('left');
+      host.className = "shengjian-bili-host above-player";
+      host.style.removeProperty("left");
       const rect = player.getBoundingClientRect();
       const parentRect = player.parentElement.getBoundingClientRect();
       const inset = parseFloat(getComputedStyle(player.parentElement).paddingLeft) || 0;
-      host.style.setProperty('width', Math.round(rect.width) + 'px', 'important');
-      host.style.setProperty('margin-left', Math.max(0, Math.round(rect.left - parentRect.left - inset)) + 'px', 'important');
+      if (rect.width > 0) {
+        host.style.setProperty("width", Math.round(rect.width) + "px", "important");
+        host.style.setProperty("margin-left", Math.max(0, Math.round(rect.left - parentRect.left - inset)) + "px", "important");
+      } else {
+        host.style.removeProperty("width");
+        host.style.removeProperty("margin-left");
+      }
     }
+    // 实测可见性兜底：若页面父容器 overflow:hidden 或高度折叠导致按钮不可见，
+    // 降级到页面级浮动位，避免出现「单条视频无按钮、刷新后恢复」。
+    try {
+      const bodyW = document.body?.getBoundingClientRect?.().width || 0;
+      if (bodyW > 0) {
+        const hr = host.getBoundingClientRect();
+        if (hr.width < 16 || hr.height < 12) {
+          const body = document.body || document.documentElement;
+          if (body && host.parentElement !== body) body.append(host);
+          host.className = "shengjian-bili-host fallback-floating";
+          host.style.removeProperty("left");
+          host.style.removeProperty("width");
+          host.style.removeProperty("margin-left");
+        }
+      }
+    } catch { /* ignore in test sandboxes without layout */ }
     return true;
   }
 
-  // B 站是 SPA：路径变化后重新挂载，播放器就绪后再注入也可靠。
+  // B 站是 SPA：路径与播单查询参数（如 /list/ml... 切 ?bvid=）变化后均重新挂载。
   let feedbackRevision = 0;
   let restoredVideoId = "";
   function restoreTaskFeedback() {
@@ -392,10 +519,14 @@
       else applyPillStatus(job.status === "downloading" ? `正在下载 ${Math.round(Number(job.progress || 0)*100)}%` : "正在下载");
     });
   }
-  let lastPath = location.pathname;
+  let lastKey = `${location.pathname || ""}${location.search || ""}|${videoIdFromLocation()}`;
+  let checkScheduled = false;
   const check = () => {
-    if (location.pathname !== lastPath) {
-      lastPath = location.pathname;
+    checkScheduled = false;
+    const currentId = videoIdFromLocation();
+    const key = `${location.pathname || ""}${location.search || ""}|${currentId}`;
+    if (key !== lastKey) {
+      lastKey = key;
       restoredVideoId = "";
       clearPillTimers();
       document.querySelectorAll(".shengjian-bili-host, .shengjian-bili-pill").forEach((el) => el.remove());
@@ -405,14 +536,25 @@
     }
     restoreTaskFeedback();
   };
+  const queueCheck = () => {
+    if (checkScheduled) return;
+    checkScheduled = true;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
+    else setTimeout(check, 16);
+  };
   check();
-  setInterval(check, 1200);
-  new MutationObserver(check).observe(document.documentElement, {
+  setInterval(check, 1000);
+  new MutationObserver(queueCheck).observe(document.documentElement, {
     childList: true,
     subtree: true,
   });
-  window.addEventListener("popstate", check, { passive: true });
-  window.addEventListener('resize', check, { passive: true });
+  window.addEventListener("popstate", queueCheck, { passive: true });
+  window.addEventListener("hashchange", queueCheck, { passive: true });
+  window.addEventListener("pageshow", queueCheck, { passive: true });
+  window.addEventListener("resize", queueCheck, { passive: true });
+  document.addEventListener?.("visibilitychange", () => {
+    if (!document.hidden) queueCheck();
+  }, { passive: true });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "shengjian-toast") {

@@ -32,10 +32,11 @@ test('preparation shows no trial advertising and subscription shows 500 credits 
     await page.screenshot({path:path.join(shots,'permanent-and-500-credits.png')});assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
-test('logged-out content navigation is truly disabled, while email OTP remains editable and consistent',async()=>{
+test('guest mode keeps local navigation open, while email OTP remains editable and consistent',async()=>{
   const page=await open({firstRun:true,loggedIn:false,accountAccess:false});
   try{
-    for(const item of await page.locator('.nav-row').all())assert.equal(await item.isDisabled(),!['setup','faq','subscription','settings'].includes(await item.getAttribute('data-page')));
+    for(const item of await page.locator('.nav-row').all())assert.equal(await item.isDisabled(),false);
+    assert.equal(await page.locator('#setupGuestSkipBtn').isVisible(),true);
     await page.locator('#setupLoginBtn').click();await page.locator('#loginEmailInput').fill('fixture@example.com');
     assert.equal(await page.locator('#loginEmailInput').inputValue(),'fixture@example.com');await page.screenshot({path:path.join(shots,'login-email.png')});
     await page.locator('#sendCodeBtn').click();await page.waitForSelector('#loginCodeInput:visible');

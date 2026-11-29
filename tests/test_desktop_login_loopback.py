@@ -8,7 +8,8 @@ from unittest.mock import Mock
 
 from app.local_api import LocalApiServer
 
-ORIGIN = 'https://foilpage.early-snipe-7202.chatgpt.site'
+ORIGIN = 'https://foilpage.keeppoiesis.com'
+LEGACY_ORIGIN = 'https://foilpage.early-snipe-7202.chatgpt.site'
 REQUEST = 'desktop-' + 'a' * 64
 
 
@@ -34,12 +35,15 @@ def test_loopback_login_proof_has_narrow_origin_body_and_route_boundaries():
         assert status == 200 and json.loads(raw)['approval_token'] == 'b' * 64
         assert headers['Access-Control-Allow-Origin'] == ORIGIN
         assert headers['Cache-Control'] == 'no-store'
-        for origin in [None,'null','https://evil.invalid',ORIGIN+'.evil.invalid']:
+        # Transition support: legacy origin remains allowed until server cutover completes.
+        legacy_status,legacy_headers,_ = request(origin=LEGACY_ORIGIN)
+        assert legacy_status == 200 and legacy_headers['Access-Control-Allow-Origin'] == LEGACY_ORIGIN
+        for origin in [None,'null','https://evil.invalid',ORIGIN+'.evil.invalid',LEGACY_ORIGIN+'.evil.invalid']:
             status,headers,_ = request(origin=origin)
             assert status == 403 and 'Access-Control-Allow-Origin' not in headers
         for body in ['{}','[]','{"request_id":"wrong"}',json.dumps({'request_id':REQUEST,'callback':'evil'}),'{"request_id":"x","request_id":"y"}','x'*1025]:
             assert request(body=body)[0] == 400
-        assert callback.call_count == 1
+        assert callback.call_count == 2
         status,headers,_ = request(method='OPTIONS')
         assert status == 204 and headers['Access-Control-Allow-Private-Network'] == 'true'
         assert request(path='/v1/agent/call',body='{}')[0] == 403

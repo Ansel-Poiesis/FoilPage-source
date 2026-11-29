@@ -81,18 +81,16 @@ for(const name of ['far','beta','review'])test(`real signed ${name} status does 
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
-test('short browser installation windows retain step instructions and a reachable diagram',async()=>{
+test('short browser installation windows keep both checklist steps and details reachable without overflow',async()=>{
   const page=await open(states.far);try{
     await page.setViewportSize({width:560,height:500});await page.locator('[data-page=browser]').click();
-    await page.locator('.browser-install-steps button').first().click();
+    await page.locator('#browserChecklist').waitFor({state:'visible'});
     await page.locator('.tool-details summary').click();
-    const readingHeight=await page.locator('.browser-install-content').evaluate(node=>node.getBoundingClientRect().height);
-    assert(readingHeight>=160,`fixed controls cannot collapse the reading area (${readingHeight}px)`);
-    await page.locator('#browserStepDescription').scrollIntoViewIfNeeded();assert(await page.locator('#browserStepDescription').isVisible());
+    await page.locator('#pairBrowser').scrollIntoViewIfNeeded();
+    assert.equal(await page.locator('#pairBrowser').isVisible(),true);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     await page.screenshot({path:path.join(shots,'browser-instructions-560x500.png')});
-    await page.locator('#browserGuideZoom').click();assert(await page.locator('.browser-pairing-large').isVisible());
-    await page.keyboard.press('Escape');await page.locator('#browserNext').click();
-    assert.equal(await page.locator('#browserStepCount').textContent(),'2 / 3');assert.deepEqual(page.errors,[]);
+    assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 test('browser guide describes an explicit F5 retry without promising every failure is fixed',async()=>{

@@ -57,6 +57,8 @@ window.AccountAuth = (() => {
     code.setAttribute('aria-describedby', 'accountAuthError'); code.value = state.code;
     const error = make('div', 'auth-error'); error.id = 'accountAuthError'; error.setAttribute('role', 'alert'); error.hidden = true;
     const hint = make('div', 'auth-status'); hint.id = 'emailLoginHint'; hint.setAttribute('role', 'status');
+    const retryService = make('button', 'btn ghost small auth-retry-btn', '重试连接');
+    retryService.id = 'authRetryServiceBtn'; retryService.type = 'button'; retryService.hidden = true;
     const actions = make('div', 'auth-actions');
     const verify = make('button', 'btn primary auth-submit', intent === 'bind' ? '绑定邮箱' : '登录');
     verify.id = 'verifyCodeBtn'; verify.type = 'button';
@@ -68,7 +70,7 @@ window.AccountAuth = (() => {
     const termsHost = make('div', 'auth-terms');
     const terms = PublicTerms.consent(termsHost, () => session.refresh());
     // 先生 2026-10-31：登录帮助长文移除——两条信息收进错误提示与 FAQ。
-    form.append(emailStep, codeStep, termsHost, error, hint, actions);
+    form.append(emailStep, codeStep, termsHost, error, hint, retryService, actions);
     dialog.append(closeButton, symbol, title, stepText, progress, form); overlay.appendChild(dialog); root.appendChild(overlay); document.body.appendChild(root);
     const app = document.querySelector('.app'); const previousInert = app?.inert || false;
     const returnFocus = options.trigger || document.activeElement;
@@ -145,6 +147,7 @@ window.AccountAuth = (() => {
       code.dispatchEvent(new Event('input', {bubbles:true}));
     };
     send.onclick = submitEmail; verify.onclick = submitCode;
+    retryService.onclick = () => { if (!busy()) options.onRetry?.(); };
     email.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); submitEmail(); } };
     code.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); submitCode(); } };
     form.onsubmit = event => { event.preventDefault(); if (state.step === 'email') submitEmail(); else submitCode(); };
@@ -173,9 +176,10 @@ window.AccountAuth = (() => {
       send.className = codeMode ? 'btn ghost small' : 'btn primary auth-submit';
       send.textContent = state.busy && !codeMode ? '提交中…' : remaining > 0 ? `${remaining} 秒后重发` : codeMode ? '重发验证码' : '获取验证码';
       verify.textContent = state.busy ? '验证中…' : intent === 'bind' ? '绑定邮箱' : '登录';
-      hint.textContent = !ready ? options.getUnavailableHint?.() || '邮箱登录暂未开放，请检查服务配置'
-        : codeMode ? '验证码已提交，请查收邮箱' : '';
+      hint.textContent = !ready ? options.getUnavailableHint?.() || '邮箱登录暂未开放，请检查服务配置或重试连接'
+        : codeMode ? '验证码已发送（约 10 分钟内有效，未收到请检查垃圾邮件）' : '';
       hint.hidden = !hint.textContent;
+      retryService.hidden = ready || locked || options.canRetry?.() !== true;
       error.textContent = state.error || ''; error.hidden = !state.error;
       email.setAttribute('aria-invalid', state.error && !codeMode ? 'true' : 'false');
       code.setAttribute('aria-invalid', state.error && codeMode ? 'true' : 'false');

@@ -78,8 +78,8 @@ window.Setup = (() => {
         <div class="setup-stage" id="setupStage">
           <section class="setup-slide setup-login" id="setupPanel-login" role="tabpanel" aria-labelledby="setupTab-login" tabindex="-1">
             <div class="setup-account-art" aria-hidden="true"><img src="assets/foilpage.png" alt=""></div>
-            <div class="setup-account-copy"><h2 id="setupAccountTitle">登录 FoilPage</h2></div>
-            <div class="setup-account-card tool-card" id="setupAccountCard"><span class="setup-account-status" role="status" id="setupAccountStatus"></span><button class="btn primary" id="setupRestoreBtn" hidden>恢复登录</button><button class="btn primary" id="setupWebLoginBtn" hidden>通过网页登录</button><button class="btn" id="setupLoginBtn">邮箱登录</button><button class="btn" id="setupGoogleLoginBtn" hidden>使用 Google 登录</button><button class="btn ghost" id="setupAccountManageBtn" hidden>管理账户</button></div>
+            <div class="setup-account-copy"><h2 id="setupAccountTitle">登录 FoilPage</h2><p class="setup-account-sub" id="setupAccountSub">登录可使用云端 AI 整理与积分；仅使用本地转写、链接下载或自带密钥，可直接以游客模式使用。</p></div>
+            <div class="setup-account-card tool-card" id="setupAccountCard"><span class="setup-account-status" role="status" id="setupAccountStatus"></span><button class="btn primary" id="setupRestoreBtn" hidden>恢复登录</button><button class="btn primary" id="setupWebLoginBtn" hidden>通过网页登录</button><button class="btn primary" id="setupLoginBtn">邮箱登录</button><button class="btn" id="setupGoogleLoginBtn" hidden>使用 Google 登录</button><button class="btn ghost" id="setupProviderRetryBtn" hidden>重试连接</button><button class="btn ghost" id="setupGuestSkipBtn" type="button">以游客模式继续（仅本地）</button><button class="btn ghost" id="setupAccountManageBtn" hidden>管理账户</button><button class="btn ghost" id="setupSwitchAccountBtn" hidden>退出登录</button></div>
           </section>
           <section class="setup-slide" id="setupPanel-environment" role="tabpanel" aria-labelledby="setupTab-environment" tabindex="-1" hidden>
             <div class="setup-heading" id="setupEnvCard"><h3>环境检测</h3><p class="setup-status" role="status" id="setupEnvState">正在检查环境…</p><button class="btn small" id="setupEnvRetryBtn" hidden>重新检查</button></div>
@@ -143,6 +143,34 @@ window.Setup = (() => {
         if(!String(settings.subscription_server_url || '').trim() || !String(settings.subscription_license_public_key || '').trim()) window.Subscription.openConnection();
         else switchView('subscription');
       };
+      host.querySelector('#setupProviderRetryBtn').onclick = () => checkProviders();
+      host.querySelector('#setupGuestSkipBtn').onclick = () => {
+        showStep('environment', {focus: true});
+        refresh();
+      };
+      host.querySelector('#setupSwitchAccountBtn').onclick = async () => {
+        const button = host.querySelector('#setupSwitchAccountBtn');
+        if (button.disabled) return;
+        const epoch = pageEpoch;
+        button.disabled = true;
+        try {
+          const result = await AppApi.accountLogout();
+          if (!result?.ok) throw new Error(result?.error || '退出登录失败');
+          for (const key of ['account_login_token', 'account_display_name', 'account_user_id', 'account_avatar']) {
+            if (AppState.settings) AppState.settings[key] = '';
+          }
+          window.AccountAccess.apply(result.account_access || {allowed: false});
+          if (isCurrent(epoch)) {
+            refreshAccount();
+            checkProviders();
+            toast('已退出登录');
+          }
+        } catch (error) {
+          if (isCurrent(epoch)) toast(error?.message || '退出登录失败，请重试', 'error');
+        } finally {
+          if (isCurrent(epoch)) button.disabled = false;
+        }
+      };
       host.querySelector('#setupGoogleLoginBtn').onclick = async () => {
         const button=host.querySelector('#setupGoogleLoginBtn');if(button.disabled || button.hidden)return;
         const epoch=pageEpoch;button.disabled=true;
@@ -157,14 +185,17 @@ window.Setup = (() => {
     showDirectories(AppState.settings);
     refreshAccount();
     checkProviders();
-    showStep(window.AccountAccess.allowed() ? currentStep === 'login' && AppState.settings?.account_login_token ? 'environment' : currentStep : 'login');
+    const startStep = !window.AccountAccess.allowed()
+      ? 'login'
+      : (currentStep === 'login' && AppState.settings?.account_login_token ? 'environment' : currentStep);
+    showStep(startStep);
     syncProtection();
-    if (window.AccountAccess.allowed()) refresh();
+    refresh();
   }
 
   function stepIndex() {return STEPS.findIndex(step => step.key === currentStep);}
   async function complete() {
-    if(completionBusy || !window.AccountAccess.allowed())return;
+    if (completionBusy) return;
     const epoch=pageEpoch,account=AppState.settings?.account_login_token;
     completionBusy=true;document.getElementById('setupNextBtn').disabled=true;
     try {
@@ -177,7 +208,6 @@ window.Setup = (() => {
   }
   function showStep(key, {focus=false} = {}) {
     if (!STEPS.some(step => step.key === key)) return false;
-    if (key !== 'login' && !window.AccountAccess.allowed()) return false;
     const stage = document.getElementById('setupStage');
     if (!stage) {currentStep=key;return true;}
     if (currentStep !== key) {closeLogin();stepScroll.set(currentStep,stage.scrollTop);}
@@ -185,14 +215,14 @@ window.Setup = (() => {
     STEPS.forEach(step => {
       const selected = step.key === key, tab = document.getElementById('setupTab-'+step.key);
       tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;
+      tab.disabled = false;
       document.getElementById('setupPanel-'+step.key).hidden=!selected;
     });
     stage.scrollTop = stepScroll.get(key) || 0;
     document.getElementById('setupPreviousBtn').disabled = stepIndex() === 0;
     document.getElementById('setupNextBtn').textContent = stepIndex() === 2 ? '进入任务 →' : '下一步 →';
-    document.getElementById('setupNextBtn').disabled = completionBusy || !window.AccountAccess.allowed();
-    document.getElementById('setupWorkbenchBtn').hidden = key === 'models' || !window.AccountAccess.allowed();
-    STEPS.forEach(step => {document.getElementById('setupTab-'+step.key).disabled=step.key!=='login'&&!window.AccountAccess.allowed();});
+    document.getElementById('setupNextBtn').disabled = completionBusy;
+    document.getElementById('setupWorkbenchBtn').hidden = key === 'models';
     if (focus) document.getElementById('setupPanel-'+key).focus({preventScroll:true});
     return true;
   }
@@ -207,32 +237,63 @@ window.Setup = (() => {
     // 先生 2026-10-25：欢迎回来后接逗号与用户名；无名可取时保持原样。
     const displayName = String(settings.account_display_name || '').trim();
     title.textContent = pending ? '正在恢复登录' : loggedIn ? (displayName ? `欢迎回来，${displayName}` : '欢迎回来') : '登录 FoilPage';
+    const sub = document.getElementById('setupAccountSub');
+    if (sub) {
+      sub.hidden = pending || loggedIn;
+    }
     document.getElementById('setupAccountCard').setAttribute('aria-busy',String(pending));
-    document.getElementById('setupAccountStatus').textContent = pending ? '正在验证…' : loggedIn ? '' : (accountNotice || AppState.accountRestoreError || (!configured ? '登录服务尚未配置' : ''));
+    document.getElementById('setupAccountStatus').textContent = pending ? '正在验证…' : loggedIn ? '' : (accountNotice || AppState.accountRestoreError || (!configured ? '登录服务尚未配置（可直接使用游客模式）' : ''));
     document.getElementById('setupRestoreBtn').hidden=loggedIn||pending||!settings.account_login_token||!configured;
     document.getElementById('setupRestoreBtn').disabled=pending;
-    document.getElementById('setupWebLoginBtn').hidden=loggedIn||pending||document.getElementById('setupWebLoginBtn').dataset.available!=='true';
-    document.getElementById('setupLoginBtn').hidden = loggedIn || pending;
-    if(loggedIn || pending)document.getElementById('setupGoogleLoginBtn').hidden=true;
+    const webBtn = document.getElementById('setupWebLoginBtn');
+    const loginBtn = document.getElementById('setupLoginBtn');
+    const cachedMethods = window.Subscription?.getCachedLoginMethods?.(settings.subscription_server_url);
+    if (cachedMethods && typeof cachedMethods.web === 'boolean' && webBtn.dataset.available === undefined) {
+      webBtn.dataset.available = String(cachedMethods.web === true);
+    }
+    const webVisible = !loggedIn && !pending && webBtn.dataset.available === 'true';
+    webBtn.hidden = !webVisible;
+    loginBtn.hidden = loggedIn || pending;
+    loginBtn.classList.toggle('primary', !webVisible && document.getElementById('setupRestoreBtn').hidden);
+    const guestBtn = document.getElementById('setupGuestSkipBtn');
+    if (guestBtn) guestBtn.hidden = loggedIn || pending;
+    if(loggedIn || pending){
+      document.getElementById('setupGoogleLoginBtn').hidden=true;
+      const retry = document.getElementById('setupProviderRetryBtn');
+      if (retry) retry.hidden = true;
+    }
     const manage=document.getElementById('setupAccountManageBtn');
     manage.textContent = !configured ? '配置登录服务' : '管理账户';
     manage.hidden = configured && !loggedIn && !accountNotice;
-    document.getElementById('setupNextBtn').disabled = completionBusy || !window.AccountAccess.allowed();
-    document.getElementById('setupWorkbenchBtn').hidden = currentStep === 'models' || !window.AccountAccess.allowed();
-    STEPS.forEach(step => {document.getElementById('setupTab-'+step.key).disabled=step.key!=='login'&&!window.AccountAccess.allowed();});
+    const switchBtn = document.getElementById('setupSwitchAccountBtn');
+    if (switchBtn) switchBtn.hidden = !loggedIn || pending;
+    document.getElementById('setupNextBtn').disabled = completionBusy;
+    document.getElementById('setupWorkbenchBtn').hidden = currentStep === 'models';
+    STEPS.forEach(step => {document.getElementById('setupTab-'+step.key).disabled=false;});
   }
 
   async function checkProviders() {
     const revision=++providerCheck, epoch=pageEpoch, server=AppState.settings?.subscription_server_url;
-    const button=document.getElementById('setupGoogleLoginBtn'),web=document.getElementById('setupWebLoginBtn');if(!button)return;
-    button.hidden=true;if(web)web.hidden=true;
+    const button=document.getElementById('setupGoogleLoginBtn'),web=document.getElementById('setupWebLoginBtn'),retry=document.getElementById('setupProviderRetryBtn');if(!button)return;
+    button.hidden=true;
+    if(retry)retry.hidden=true;
+    const cached = window.Subscription?.getCachedLoginMethods?.(server);
+    if(web && cached?.web !== true) web.hidden=true;
     if(!server || window.AccountAccess.allowed() || AppState.accountRestorePending)return;
     try {
       const contract=await AppApi.checkSubscriptionService();
       if(revision!==providerCheck || !isCurrent(epoch) || server!==AppState.settings?.subscription_server_url)return;
+      window.Subscription?.observeServiceContract?.(server, contract);
       button.hidden=contract?.login_methods?.google!==true || window.AccountAccess.allowed();
-      if(web){web.dataset.available=String(contract?.login_methods?.web===true);web.hidden=contract?.login_methods?.web!==true||window.AccountAccess.allowed();}
-    } catch(_) { /* Unconfigured providers remain hidden. */ }
+      if(web){web.dataset.available=String(contract?.login_methods?.web===true);}
+      accountNotice = '';
+      refreshAccount();
+    } catch(_) {
+      if(revision!==providerCheck || !isCurrent(epoch) || server!==AppState.settings?.subscription_server_url)return;
+      if(web){web.dataset.available='false';}
+      if(!window.AccountAccess.allowed() && retry) retry.hidden=false;
+      refreshAccount();
+    }
   }
 
   function modelProtected() {

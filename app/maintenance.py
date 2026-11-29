@@ -27,7 +27,7 @@ from app.backup_restore import (
 
 TEXT_SUFFIXES = frozenset({".md", ".txt", ".json", ".srt", ".vtt"})
 LOG_TAIL_LINES = 500
-MANIFEST_ARTIFACT_PATHS = ("segments_path", "translation_path", "translation_segments_path")
+MANIFEST_ARTIFACT_PATHS = ("segments_path", "translation_path", "translation_segments_path", "distill_path")
 BACKUP_FORMAT_VERSION = 2
 _BACKUP_EXCLUDED_PARTS = (".text-delete-", ".deletion-cache-", RECOVERY_DIRECTORY)
 

@@ -79,9 +79,8 @@ async function capture(page,name,{expand=false}={}){
         await page.evaluate(step=>Setup.showStep(step),step);await capture(page,'setup-'+step+'-'+suffix,{expand:true});
       }
       await page.evaluate(()=>switchView('browser'));
-      for(let step=0;step<3;step++){
-        await page.locator('.browser-install-steps button').nth(step).click();await capture(page,'browser-step'+step+'-'+suffix,{expand:true});
-      }
+      await page.locator('#browserChecklist').waitFor({state:'visible'});
+      await capture(page,'browser-'+suffix,{expand:true});
       for(const [chapter,count] of [['environment',5],['browser',4],['application',7]]){
         await page.evaluate(chapter=>Onboarding.show({chapter,resume:false}),chapter);
         for(let step=0;step<count;step++){

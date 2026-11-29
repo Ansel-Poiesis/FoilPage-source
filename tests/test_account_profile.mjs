@@ -377,8 +377,8 @@ test('a revoked account push cannot be unlocked by an older settings response',a
     await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('积分已同步'));
     assert.equal(await page.evaluate(()=>AccountAccess.allowed()),false);
     assert.equal(await page.evaluate(()=>AppState.settings.account_access.revision),2);
-    assert.equal(await page.locator('[data-page=workbench]').isDisabled(),true);
-    assert.equal(await page.locator('[data-page=workbench]').getAttribute('aria-disabled'),'true');
+    assert.equal(await page.evaluate(()=>document.body.dataset.accountAccess),'guest');
+    assert.equal(await page.locator('[data-page=workbench]').isDisabled(),false,'游客模式下本地工作区仍可访问');
     assert.equal(await page.evaluate(()=>AppState.currentView),'subscription','撤销后保留可用的账户修复界面');
     assert.equal(await page.locator('[data-page=setup]').isEnabled(),true,'登录入口保持可用');
     await page.locator('[data-page=setup]').click();

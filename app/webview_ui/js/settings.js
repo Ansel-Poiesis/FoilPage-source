@@ -320,7 +320,7 @@ window.Settings = (() => {
 
   function dirCtrl(pathValue, pickKey, openValue) {
     const wrap = document.createElement("div");
-    wrap.style.cssText = "display:flex;align-items:center;gap:8px;flex:1;min-width:0;justify-content:flex-end;";
+    wrap.style.cssText = "display:flex;align-items:center;gap:10px;flex:1;min-width:0;justify-content:flex-end;";
     const box = document.createElement("div");
     box.className = "path-box";
     const txt = document.createElement("span");
@@ -544,7 +544,7 @@ window.Settings = (() => {
 
   function agentGuideControls() {
     const controls = document.createElement("div");
-    controls.style.cssText = "display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;";
+    controls.className = "row-controls";
     const read = document.createElement("button"), copy = document.createElement("button");
     for (const button of [read,copy]) { button.type = "button"; button.className = "btn ghost small"; }
     read.textContent = "阅读指南"; read.setAttribute("aria-label", "阅读配置指南");
@@ -1731,7 +1731,10 @@ window.Settings = (() => {
         })
           .finally(() => { checkBtn.disabled = false; checkBtn.textContent = "运行数据自检"; });
       };
-      g.append(checkBtn, resultBox);
+      const checkWrap = document.createElement("div");
+      checkWrap.className = "settings-data-check";
+      checkWrap.appendChild(checkBtn);
+      g.append(checkWrap, resultBox);
 
       const backupBtn = document.createElement("button");
       backupBtn.className = "btn small";
@@ -1824,8 +1827,6 @@ window.Settings = (() => {
       }).catch((e) => {if (inSection("startup") && pane.isConnected) toast("操作失败：" + (e && e.message || e), "error");});
     }, "launch_at_startup");
     g.appendChild(row("开机静默启动", "", launchToggle));
-    const ciWakeToggle = toggleEl(!!s().ci_runner_wakeup, () => save({ ci_runner_wakeup: !s().ci_runner_wakeup }), "ci_runner_wakeup");
-    g.appendChild(row("启动时唤起工程 CI 服务", "本机装有 CI Runner 服务时自动拉起（开发机功能）", ciWakeToggle));
     const trayToggle = toggleEl(!!s().close_to_tray, () => save({ close_to_tray: !s().close_to_tray }), "close_to_tray");
     g.appendChild(row("关闭窗口后驻留托盘", "", trayToggle));
     const notifyToggle = toggleEl(s().task_notifications !== false, () => save({ task_notifications: s().task_notifications === false }), "task_notifications");
@@ -1859,7 +1860,7 @@ window.Settings = (() => {
     const soundPathCtrl = (kind, hint) => {
       const key = "notification_sound_" + kind + "_path";
       const wrap = document.createElement("div");
-      wrap.style.cssText = "display:flex;align-items:center;gap:8px;flex:1;min-width:0;justify-content:flex-end;";
+      wrap.style.cssText = "display:flex;align-items:center;gap:10px;flex:1;min-width:0;justify-content:flex-end;";
       const box = document.createElement("div");
       box.className = "path-box";
       const txt = document.createElement("span");
@@ -1929,7 +1930,213 @@ window.Settings = (() => {
     const autoRestart = toggleEl(!!s().worker_auto_restart, () => save({ worker_auto_restart: !s().worker_auto_restart }), "worker_auto_restart");
     g.appendChild(row("自动恢复转写服务", "", autoRestart));
     pane.appendChild(g);
+
+    const rg = group("本地服务与资源收束");
+    const statusControls = document.createElement("div");
+    statusControls.className = "row-controls resource-curb-actions";
+    const statusLabel = document.createElement("span");
+    statusLabel.className = "set-value resource-curb-status";
+    statusLabel.id = "resourceCurbLabel";
+    statusLabel.setAttribute("role", "status");
+    const curbNowBtn = document.createElement("button");
+    curbNowBtn.type = "button";
+    curbNowBtn.id = "resourceCurbNowBtn";
+    curbNowBtn.className = "btn ghost small";
+    curbNowBtn.textContent = "立即收束";
+    const wakeBtn = document.createElement("button");
+    wakeBtn.type = "button";
+    wakeBtn.id = "resourceWakeBtn";
+    wakeBtn.className = "btn ghost small";
+    wakeBtn.textContent = "恢复服务";
+    statusControls.append(statusLabel, curbNowBtn, wakeBtn);
+
+    const statusRow = row("当前状态", "空闲 15 分钟后自动收束", statusControls);
+    const statusSummary = statusRow.querySelector(".set-hint");
+    statusSummary.id = "resourceCurbSummary";
+    rg.appendChild(statusRow);
+
+    const IDLE_OPTIONS = [
+      { value: "0", label: "不自动收束" },
+      { value: "5", label: "5 分钟" },
+      { value: "10", label: "10 分钟" },
+      { value: "15", label: "15 分钟（推荐）" },
+      { value: "30", label: "30 分钟" },
+      { value: "60", label: "60 分钟" },
+      { value: "120", label: "2 小时" },
+    ];
+    const currentIdleMinutes = Number.isInteger(s().idle_curb_minutes) ? s().idle_curb_minutes : 15;
+    const idleOptions = IDLE_OPTIONS.some(opt => opt.value === String(currentIdleMinutes))
+      ? IDLE_OPTIONS
+      : [...IDLE_OPTIONS, { value: String(currentIdleMinutes), label: `${currentIdleMinutes} 分钟` }];
+    const refreshLiveResourceStatus = () => {
+      if (typeof AppApi.resourceStatus !== "function") return;
+      AppApi.resourceStatus().then((res) => {
+        if (!res || res.ok === false) return;
+        AppState.resources = res;
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
+      }).catch(() => {});
+    };
+    const idleMinutesSelect = selectEl(String(currentIdleMinutes), idleOptions, async (v) => {
+      const saved = await save({ idle_curb_minutes: Number(v) });
+      if (saved) refreshLiveResourceStatus();
+      return saved;
+    }, () => String(Number.isInteger(s().idle_curb_minutes) ? s().idle_curb_minutes : 15));
+    idleMinutesSelect.id = "idleCurbMinutesSelect";
+    rg.appendChild(row("闲置自动收束", "无活跃下载或转写超过该时长后自动释放本地占用", idleMinutesSelect));
+
+    const currentCurbMode = s().idle_curb_mode === "deep" ? "deep" : "standard";
+    const curbModeSelect = selectEl(currentCurbMode, [
+      { value: "standard", label: "标准（保留扩展 API）" },
+      { value: "deep", label: "深度（暂停本地 API）" },
+    ], async (v) => {
+      const saved = await save({ idle_curb_mode: v });
+      if (saved) refreshLiveResourceStatus();
+      return saved;
+    }, () => (s().idle_curb_mode === "deep" ? "deep" : "standard"));
+    curbModeSelect.id = "idleCurbModeSelect";
+    rg.appendChild(row("收束范围", "标准收束释放 Worker 内存/显存并保留扩展连接；深度收束一并暂停本地 API 服务", curbModeSelect));
+
+    const windowControls = document.createElement("div");
+    windowControls.className = "row-controls resource-window-actions";
+    const WINDOW_PRESETS = [
+      { minutes: 15, label: "15 分钟", id: "resourceWindow15Btn" },
+      { minutes: 30, label: "30 分钟", id: "resourceWindow30Btn" },
+      { minutes: 60, label: "60 分钟", id: "resourceWindow60Btn" },
+    ];
+    for (const preset of WINDOW_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = preset.id;
+      btn.className = "btn ghost small";
+      btn.dataset.windowMinutes = String(preset.minutes);
+      btn.setAttribute("aria-pressed", "false");
+      btn.textContent = preset.label;
+      btn.onclick = () => runControl(btn, async () => {
+        try {
+          const res = await AppApi.armServiceWindow(preset.minutes, s().idle_curb_mode || "standard");
+          if (!res || res.ok === false) throw new Error(res?.error || "限时设置失败");
+          AppState.resources = res;
+          if (inSection("startup") && pane.isConnected) {
+            syncRuntimeState();
+            toast(res.message || `已开启限时运行：将在 ${preset.minutes} 分钟后自动收束本地服务与占用`);
+          }
+          return res;
+        } catch (error) {
+          if (inSection("startup") && pane.isConnected) toast(error?.message || "限时设置失败", "error");
+        }
+      });
+      btn.syncConfirmedDisplay = () => syncRuntimeState();
+      windowControls.appendChild(btn);
+    }
+    const cancelWindowBtn = document.createElement("button");
+    cancelWindowBtn.type = "button";
+    cancelWindowBtn.id = "resourceWindowCancelBtn";
+    cancelWindowBtn.className = "btn ghost small";
+    cancelWindowBtn.textContent = "取消限时";
+    cancelWindowBtn.hidden = true;
+    cancelWindowBtn.onclick = () => runControl(cancelWindowBtn, async () => {
+      try {
+        const res = await AppApi.armServiceWindow(0, "");
+        if (!res || res.ok === false) throw new Error(res?.error || "取消限时失败");
+        AppState.resources = res;
+        if (inSection("startup") && pane.isConnected) {
+          syncRuntimeState();
+          toast(res.message || "已取消限时收束");
+        }
+        return res;
+      } catch (error) {
+        if (inSection("startup") && pane.isConnected) toast(error?.message || "取消限时失败", "error");
+      }
+    });
+    cancelWindowBtn.syncConfirmedDisplay = () => syncRuntimeState();
+    windowControls.appendChild(cancelWindowBtn);
+    rg.appendChild(row("限时保持活跃", "开启后在指定时间内保持服务活跃，到时自动收束（不中断进行中的任务）", windowControls));
+
+    curbNowBtn.onclick = () => runControl(curbNowBtn, async () => {
+      try {
+        const res = await AppApi.curbResources(s().idle_curb_mode || "standard");
+        if (!res || res.ok === false) throw new Error(res?.error || "收束操作失败");
+        AppState.resources = res;
+        if (inSection("startup") && pane.isConnected) {
+          syncRuntimeState();
+          toast(res.message || "已收束本地服务与占用");
+        }
+        return res;
+      } catch (error) {
+        if (inSection("startup") && pane.isConnected) toast(error?.message || "收束操作失败", "error");
+      }
+    });
+    curbNowBtn.syncConfirmedDisplay = () => syncRuntimeState();
+    wakeBtn.onclick = () => runControl(wakeBtn, async () => {
+      try {
+        const res = await AppApi.wakeServices();
+        if (!res || res.ok === false) throw new Error(res?.error || "恢复服务失败");
+        AppState.resources = res;
+        if (inSection("startup") && pane.isConnected) {
+          syncRuntimeState();
+          toast(res.message || "本地服务已恢复正常待命");
+        }
+        return res;
+      } catch (error) {
+        if (inSection("startup") && pane.isConnected) toast(error?.message || "恢复服务失败", "error");
+      }
+    });
+    wakeBtn.syncConfirmedDisplay = () => syncRuntimeState();
+
+    pane.appendChild(rg);
+    syncRuntimeState(pane);
+    queueMicrotask(refreshLiveResourceStatus);
     return pane;
+  }
+
+  function syncRuntimeState(root) {
+    const pane = root || document.getElementById("settingsPane");
+    if (!pane || (!root && !inSection("startup"))) return;
+    const labelEl = pane.querySelector("#resourceCurbLabel");
+    const summaryEl = pane.querySelector("#resourceCurbSummary");
+    const curbBtn = pane.querySelector("#resourceCurbNowBtn");
+    const wakeBtn = pane.querySelector("#resourceWakeBtn");
+    const cancelBtn = pane.querySelector("#resourceWindowCancelBtn");
+    if (!labelEl || !summaryEl) return;
+    const idleMinutes = Number.isInteger(s().idle_curb_minutes) ? s().idle_curb_minutes : 15;
+    const selectedMode = s().idle_curb_mode === "deep" ? "deep" : "standard";
+    const info = AppState.resources || {
+      state: "active",
+      curbed: false,
+      curb_level: "",
+      pending_curb: false,
+      window_minutes: 0,
+      worker_idle_suspended: false,
+      local_api_idle_suspended: false,
+      label: "正常待命",
+      summary: idleMinutes > 0
+        ? `空闲 ${idleMinutes} 分钟后自动收束`
+        : "自动收束已关闭（可在下方开启闲置收束或临时限时）",
+    };
+    const state = info.state || (info.curbed ? "curbed" : "active");
+    labelEl.dataset.state = state;
+    labelEl.textContent = info.label || "正常待命";
+    summaryEl.textContent = info.summary || "";
+    const alreadyCurbedAtMode = Boolean(info.curbed && info.curb_level === selectedMode);
+    if (curbBtn && !curbBtn.hasAttribute("aria-busy")) {
+      curbBtn.disabled = Boolean(info.pending_curb || alreadyCurbedAtMode);
+    }
+    const needsWake = Boolean(
+      info.curbed
+      || info.pending_curb
+      || info.worker_idle_suspended
+      || info.local_api_idle_suspended
+    );
+    if (wakeBtn) {
+      wakeBtn.hidden = !needsWake;
+    }
+    if (cancelBtn) {
+      cancelBtn.hidden = !(state === "window_active" || state === "pending_curb");
+    }
+    pane.querySelectorAll("[data-window-minutes]").forEach((btn) => {
+      const active = state === "window_active" && Number(btn.dataset.windowMinutes) === Number(info.window_minutes);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
   }
 
   /* ---------------- 关于 ---------------- */
@@ -1992,7 +2199,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.7"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.1.8"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");
@@ -2000,26 +2207,48 @@ window.Settings = (() => {
       updateBtn.textContent = "检查更新";
       const updateStatus = document.createElement("span");
       updateStatus.className = "hint";
-      updateStatus.style.marginLeft = "10px";
       const updateWrap = document.createElement("div");
       updateWrap.className = "settings-update-actions";
       updateBtn.onclick = () => {
         updateBtn.disabled = true;
         updateBtn.textContent = "检查中…";
         AppApi.checkUpdate().then((r) => {
+          updateStatus.replaceChildren();
           if (!r || !r.ok) {
-            updateStatus.textContent = (r && r.error) || "无法连接更新服务";
+            updateStatus.textContent = (r && r.error) || "暂时连不上更新服务器，请检查网络或稍后再试";
             return;
           }
           if (r.is_latest) {
             updateStatus.textContent = "已是最新版本（" + r.latest + "）";
           } else {
-            updateStatus.textContent = "发现新版本 " + r.latest;
+            updateStatus.appendChild(document.createTextNode("发现新版本 " + r.latest + " "));
+            if (r.installer_url && typeof AppApi.downloadAndLaunchUpdate === "function") {
+              const dlBtn = document.createElement("button");
+              dlBtn.type = "button";
+              dlBtn.className = "btn primary small";
+              dlBtn.textContent = "下载并安装";
+              dlBtn.onclick = async () => {
+                dlBtn.disabled = true;
+                dlBtn.textContent = "正在下载安装包…";
+                try {
+                  const res = await AppApi.downloadAndLaunchUpdate(r.installer_url, r.installer_sha256 || "");
+                  if (!res?.ok) throw new Error(res?.error || "下载失败，请前往发行页手动下载");
+                  toast(res.verified ? "校验通过，正在启动新版本安装程序" : "下载完成，正在启动新版本安装程序");
+                  dlBtn.textContent = "已启动安装程序";
+                } catch (err) {
+                  dlBtn.disabled = false;
+                  dlBtn.textContent = "下载并安装";
+                  toast(err.message || "下载失败，请前往发行页手动下载", "error");
+                }
+              };
+              updateStatus.appendChild(dlBtn);
+              updateStatus.appendChild(document.createTextNode(" "));
+            }
             const go = document.createElement("a");
             go.href = r.url || "#";
             go.target = "_blank";
-            go.textContent = "前往下载";
-            updateStatus.appendChild(document.createTextNode(" "));
+            go.rel = "noopener noreferrer";
+            go.textContent = "前往发行页";
             updateStatus.appendChild(go);
           }
         }).catch((e) => { updateStatus.textContent = "检查失败：" + (e && e.message || e); })
@@ -2037,12 +2266,17 @@ window.Settings = (() => {
     guideBtn.textContent = "重新阅读新手引导";
     guideBtn.onclick = () => { if (window.Onboarding) window.Onboarding.show(); };
     g.appendChild(row("新手引导", "", guideBtn));
+    const shortcutsBtn = document.createElement("button");
+    shortcutsBtn.type = "button";
+    shortcutsBtn.className = "btn ghost small";
+    shortcutsBtn.textContent = "查看快捷键";
+    shortcutsBtn.onclick = () => window.showShortcutsModal?.();
+    g.appendChild(row("键盘快捷键", "随时按 ? 键也可唤起速查表", shortcutsBtn));
     pane.appendChild(g);
 
     g = group("反馈与诊断");
     const feedbackChannel = document.createElement("div");
-    feedbackChannel.className = "set-ctrl";
-    feedbackChannel.style.gap = "8px";
+    feedbackChannel.className = "row-controls";
     const mailCopy = document.createElement("button");
     mailCopy.className = "btn ghost small";
     mailCopy.textContent = "复制邮箱";
@@ -2175,5 +2409,5 @@ window.Settings = (() => {
     render();
   }
 
-  return { render, show, save, observeRevision, controls: { inputEl, row, valueEl, group } };
+  return { render, show, save, observeRevision, syncRuntimeState, controls: { inputEl, row, valueEl, group } };
 })();

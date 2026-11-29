@@ -316,16 +316,16 @@ def test_two_metadata_writers_cannot_produce_a_mixed_patch(agent_app):
 
 
 @pytest.mark.parametrize("grant", ["none", "expired", "wrong_device"])
-def test_retry_preserves_account_gate_queue_attempts_and_local_balances(agent_app, grant):
+def test_retry_allows_guest_local_requeue_while_preserving_attempts_and_balances(agent_app, grant):
     add_job(agent_app.controller, status="failed", attempts=2)
     if grant != "none":
         agent_app.controller.settings = grant_account(agent_app.store, agent_app.store.base_dir,
             **({"expires_at": time.time() - 1} if grant == "expired" else {"device": "wrong-test-device"}))
-    before = agent_app.controller.queue.get_job(JOB_ID)
     balance = agent_app.controller.settings.get("credit_balance")
     status, payload, _ = request(agent_app, method="tasks.retry", params={"task_id": TASK_ID})
-    assert status == 403 and payload["error"]["code"] == "login_required"
-    assert agent_app.controller.queue.get_job(JOB_ID) == before
+    assert status == 200 and payload["result"]["status"] == "queued"
+    job = agent_app.controller.queue.get_job(JOB_ID)
+    assert job["status"] == "queued" and job["attempts"] == 2 and job["max_attempts"] == 3
     assert agent_app.controller.settings.get("credit_balance") == balance
 
 
@@ -355,7 +355,7 @@ def test_cancellation_remains_available_without_a_login_and_never_deletes_text(a
     assert target.read_text(encoding="utf-8") == "原始测试正文"
 
 
-def test_download_task_cancel_is_available_but_retry_cannot_bypass_account_gate(agent_app):
+def test_download_task_cancel_and_guest_local_retry_preserve_attempt_counters(agent_app):
     downloaded = agent_app.controller.downloads.create("https://fixture.invalid/signed-private",
         "下载测试", "douyin", {"transcribe": False})
     download_id = downloaded["id"]
@@ -366,11 +366,6 @@ def test_download_task_cancel_is_available_but_retry_cannot_bypass_account_gate(
     agent_app.controller.downloads.transition(second["id"], "resolving")
     agent_app.controller.downloads.transition(second["id"], "failed", error={"code": "fixture", "retryable": True})
     before = agent_app.controller.downloads.get(second["id"])
-    status, payload, _ = request(agent_app, method="tasks.retry", params={"task_id": "dl:" + second["id"]})
-    assert status == 403 and payload["error"]["code"] == "login_required"
-    assert agent_app.controller.downloads.get(second["id"]) == before
-    assert agent_app.coordinator.retries == 0
-    agent_app.controller.settings = grant_account(agent_app.store, agent_app.store.base_dir)
     assert result(agent_app, "tasks.retry", {"task_id": "dl:" + second["id"]})["status"] == "received"
     assert agent_app.coordinator.retries == 1
     assert agent_app.controller.downloads.get(second["id"])["attempts"] == before["attempts"]

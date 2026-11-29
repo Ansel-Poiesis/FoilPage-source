@@ -7,7 +7,25 @@ window.LibraryModel = Object.freeze({
   documentView,
   sortedDocs,
   applyTagFilter,
+  stripMarkdown,
 });
+
+function stripMarkdown(text) {
+  let s = String(text || '').replace(/\r\n?/g, '\n');
+  s = s.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, body) => body.replace(/^\n+|\n+$/g, ''));
+  s = s.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  s = s.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  s = s.replace(/^\s{0,3}>\s?/gm, '');
+  s = s.replace(/^\s{0,3}[-*+]\s+/gm, '• ');
+  s = s.replace(/^\s*(?:[-*_]\s*){3,}$/gm, '');
+  s = s.replace(/`([^`]+)`/g, '$1');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '$1');
+  s = s.replace(/__([^_]+)__/g, '$1');
+  s = s.replace(/~~([^~]+)~~/g, '$1');
+  s = s.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '$1');
+  return s.replace(/\n{3,}/g, '\n\n').trim();
+}
 
 function textSignature(text) {
   let value = 2166136261;
@@ -16,9 +34,9 @@ function textSignature(text) {
 }
 
 function documentView(doc, saved) {
-  const tabs = {final: doc.has_final, raw: doc.has_raw};
+  const tabs = {final: doc.has_final, raw: doc.has_raw, distill: doc.has_distill};
   return {
-    tab: tabs[saved?.tab] ? saved.tab : doc.has_final ? 'final' : 'raw',
+    tab: tabs[saved?.tab] ? saved.tab : doc.has_final ? 'final' : doc.has_raw ? 'raw' : 'distill',
     translationView: doc.has_translation && ['off', 'replace', 'segments', 'page'].includes(saved?.translationView)
       ? saved.translationView : 'off',
   };

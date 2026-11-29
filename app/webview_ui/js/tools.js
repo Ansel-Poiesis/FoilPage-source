@@ -4,7 +4,11 @@
 window.Tools = (() => {
   const drafts = { url: '', title: '', transcribe: true };
   let linkBusy = false, linkMessage = '', linkError = false, pairingBusy = false;
-  let browserStepControl = () => {};
+  let browserPollTimer = null, browserCountdownTimer = null, browserPairingDeadline = 0;
+  function stopBrowserTimers() {
+    clearTimeout(browserPollTimer); browserPollTimer = null;
+    clearInterval(browserCountdownTimer); browserCountdownTimer = null;
+  }
   function paintLinks() {
     const form = document.getElementById('linkForm'); if (!form) return;
     form.setAttribute('aria-busy', String(linkBusy));
@@ -87,6 +91,7 @@ window.Tools = (() => {
   }
   async function render(key) {
     dropEvents?.abort(); dropEvents = null;
+    stopBrowserTimers();
     const host = document.getElementById('page-' + key);
     if (key === 'links') {
       host.innerHTML = `<div class="tool-page"><div class="tool-intro"><span class="tool-symbol">${AppIcons('link')}</span><div class="tool-intro-copy"><h2>粘贴链接下载</h2><p>支持 B 站、YouTube 与抖音链接，可同时加入本地转写队列。</p></div></div>
@@ -113,6 +118,13 @@ window.Tools = (() => {
           if (!res?.ok) {
             linkError = true; linkMessage = `${res?.error || '提交失败'}${res?.task_id ? `；失败诊断已写入任务列表（${res.task_id}）` : ''}`;
             return;
+          }
+          drafts.url = ''; drafts.title = '';
+          if (AppState.currentView === 'links') {
+            const urlField = host.querySelector('#linkUrl');
+            const titleField = host.querySelector('#linkTitle');
+            if (urlField) urlField.value = '';
+            if (titleField) titleField.value = '';
           }
           linkMessage = '已加入任务';
         } catch (error) { linkError = true; linkMessage = error?.message || '提交失败，请重试'; }
@@ -168,100 +180,207 @@ window.Tools = (() => {
         }
       }, {signal});
     } else if (key === 'browser') {
-      host.innerHTML = `<div class="tool-page browser-install-page"><div class="tool-card browser-install-card"><div class="browser-install-head"><h2>连接浏览器</h2><div class="connection-line"><span class="worker-dot" id="browserDot"></span><span id="browserStatus" role="status">正在检查配对…</span></div></div><nav class="browser-install-steps" aria-label="浏览器安装步骤"></nav><div class="browser-install-content"><h3 id="browserStepTitle"></h3><p id="browserStepDescription"></p><button type="button" class="browser-install-figure" id="browserGuideZoom" aria-label="放大当前步骤示意图"><img id="browserStepImage" alt=""><span>${AppIcons('search')}放大示意图</span></button><div class="browser-step-actions" data-browser-step="0"><div class="tool-buttons"><button class="btn primary" id="openExtPage">打开浏览器扩展页</button><button class="btn ghost" id="extensionDir">打开扩展目录</button></div><p class="path-text" id="extensionPath" aria-label="固定扩展目录"></p></div><div class="browser-step-actions" data-browser-step="2" hidden><p id="browserHint"></p><div class="tool-buttons"><button class="btn primary" id="pairBrowser">允许连接</button><button class="icon-btn" id="checkBrowser" title="检查配对" aria-label="检查配对">${AppIcons('retry')}</button></div></div></div><div class="browser-install-footer"><button class="btn ghost small" id="browserPrevious">上一步</button><span id="browserStepCount" aria-live="polite"></span><button class="btn small" id="browserNext">下一步</button></div><details class="tool-details"><summary>首次安装与后续更新</summary><p>首次选择「加载已解压的扩展」，加载下方固定目录；以后保留此路径。</p><p>以后随桌面升级更新扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请刷新。</p><p>若版本仍不一致，请重新加载本页目录并配对。</p></details></div></div>`;
-      const steps = [
-        {title:'加载扩展', description:'在扩展管理页开启开发者模式，加载 FoilPage 的固定扩展目录。'},
-        {title:'打开扩展', description:'点击浏览器工具栏的 FoilPage 图标。未显示时，在扩展菜单中固定 FoilPage。'},
-        {title:'完成连接', description:'先允许连接，再在浏览器扩展中点击「一键配置 FoilPage」。'},
-      ];
-      host.querySelector('.browser-install-head .connection-line').append(host.querySelector('#checkBrowser'));
-      const footer = host.querySelector('.browser-install-footer');
-      for (const [index,controls] of [[0,host.querySelector('[data-browser-step="0"] .tool-buttons')],[2,host.querySelector('[data-browser-step="2"] .tool-buttons')]]) {
-        const actions = document.createElement('div'); actions.className = 'browser-step-actions'; actions.dataset.browserStep = String(index);
-        actions.append(controls);footer.insertBefore(actions,host.querySelector('#browserStepCount'));
-      }
-      let step = 0, stepChosen = false;
-      const stepButtons = steps.map((item, i) => {
-        const button = document.createElement('button'); button.type = 'button';
-        button.innerHTML = `<span class="browser-step-number">${i + 1}</span><span>${item.title}</span>`;
-        button.setAttribute('aria-controls', 'browserStepTitle');
-        button.onclick = () => {stepChosen = true; step = i; paintStep();};
-        host.querySelector('.browser-install-steps').append(button); return button;
-      });
-      const paintStep = () => {
-        host.querySelector('#browserStepTitle').textContent = steps[step].title;
-        host.querySelector('#browserStepDescription').textContent = steps[step].description;
-        const image = host.querySelector('#browserStepImage');
-        image.src = 'assets/browser-pairing-' + (step + 1) + '.svg'; image.alt = steps[step].title + '示意图';
-        host.querySelectorAll('[data-browser-step]').forEach(node => {node.hidden = Number(node.dataset.browserStep) !== step;});
-        stepButtons.forEach((button, i) => {
-          button.classList.toggle('is-active', i === step);
-          if (i === step) button.setAttribute('aria-current', 'step'); else button.removeAttribute('aria-current');
-        });
-        host.querySelector('#browserPrevious').disabled = step === 0;
-        host.querySelector('#browserNext').hidden = step === steps.length - 1;
-        host.querySelector('#browserStepCount').textContent = (step + 1) + ' / ' + steps.length;
-      };
-      host.querySelector('#browserPrevious').onclick = () => {stepChosen = true; step = Math.max(0, step - 1); paintStep();};
-      host.querySelector('#browserNext').onclick = () => {stepChosen = true; step = Math.min(steps.length - 1, step + 1); paintStep();};
-      host.querySelector('#browserGuideZoom').querySelector('span').innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5M7 10h6m-3-3v6"/></svg>放大示意图';
-      host.querySelector('#browserGuideZoom').onclick = () => openModal(steps[step].title,
-        '<img class="browser-pairing-large" src="assets/browser-pairing-' + (step + 1) + '.svg" alt="' + steps[step].title + '示意图">');
-      paintStep();
-      browserStepControl = index => {
-        if(AppState.currentView!=='browser' || !host.querySelector('.browser-install-card')?.isConnected || !Number.isInteger(index) || index<0 || index>=steps.length)return;
-        stepChosen=true;step=index;paintStep();
-      };
+      host.innerHTML = `<div class="tool-page browser-install-page">
+        <div class="tool-card browser-install-card">
+          <div class="browser-install-head">
+            <div class="browser-head-copy">
+              <h2>连接浏览器</h2>
+              <p class="browser-head-sub">安装本地扩展并完成一次配对，即可在 B 站、抖音、YouTube 视频页一键下载与转写。</p>
+            </div>
+            <div class="connection-line">
+              <span class="worker-dot" id="browserDot"></span>
+              <span id="browserStatus" role="status">正在检查配对…</span>
+              <button class="icon-btn" id="checkBrowser" type="button" title="检查配对" aria-label="检查配对">${AppIcons('retry')}</button>
+            </div>
+          </div>
+
+          <div class="browser-checklist" id="browserChecklist">
+            <section class="browser-step-card" data-browser-step="0" aria-labelledby="browserStep1Title">
+              <div class="browser-step-head">
+                <span class="browser-step-badge" aria-hidden="true">1</span>
+                <div class="browser-step-meta">
+                  <h3 id="browserStep1Title">加载本地扩展（只需一次）</h3>
+                  <p>在扩展页开启右上角「开发者模式」，将打开的 <code>browser-extension</code> 文件夹直接拖进扩展页（或点「加载已解压的扩展」并 <code>Ctrl+V</code> 粘贴路径）。</p>
+                </div>
+              </div>
+              <div class="browser-step-body">
+                <div class="tool-buttons">
+                  <button class="btn primary" id="openExtPage" type="button">打开扩展页并复制路径</button>
+                  <button class="btn ghost" id="extensionDir" type="button">打开扩展目录</button>
+                  <button class="btn ghost" id="copyExtensionPath" type="button">复制路径</button>
+                </div>
+                <p class="path-text" id="extensionPath" aria-label="固定扩展目录"></p>
+              </div>
+            </section>
+
+            <section class="browser-step-card" data-browser-step="1" aria-labelledby="browserStep2Title">
+              <div class="browser-step-head">
+                <span class="browser-step-badge" aria-hidden="true">2</span>
+                <div class="browser-step-meta">
+                  <h3 id="browserStep2Title">点击扩展完成配对</h3>
+                  <p id="browserHint" role="status">点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。</p>
+                </div>
+              </div>
+              <div class="browser-step-body">
+                <div class="tool-buttons">
+                  <button class="btn primary" id="pairBrowser" type="button">允许连接</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <details class="tool-details">
+            <summary>首次安装与后续更新</summary>
+            <p>首次选择「加载已解压的扩展」（或拖入文件夹）加载上方固定目录；以后保留此路径，无需重复安装。</p>
+            <p>桌面升级会自动更新目录内的扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请按 F5 刷新。</p>
+            <p>若版本仍不一致，请重新加载本页目录并配对。</p>
+          </details>
+        </div>
+      </div>`;
+
       let status, checkRevision = 0;
-      const panel = host.querySelector('.tool-card');
-      host.querySelector('#extensionDir').disabled = true;
-      host.querySelector('#pairBrowser').disabled = true;
+      const panel = host.querySelector('.browser-install-card');
+      const pairBtn = host.querySelector('#pairBrowser');
+      const extDirBtn = host.querySelector('#extensionDir');
+      const copyPathBtn = host.querySelector('#copyExtensionPath');
+      const step2Card = host.querySelector('[data-browser-step="1"]');
+      extDirBtn.disabled = true;
+      copyPathBtn.disabled = true;
+      pairBtn.disabled = true;
+
       const isCurrent = revision => AppState.currentView === 'browser' && panel.isConnected && revision === checkRevision;
+      const formatCountdown = ms => {
+        const total = Math.max(0, Math.ceil(ms / 1000));
+        const min = Math.floor(total / 60), sec = total % 60;
+        return `${min}:${String(sec).padStart(2, '0')}`;
+      };
+      const updatePairingHint = () => {
+        if (AppState.currentView !== 'browser' || !panel.isConnected) { stopBrowserTimers(); return; }
+        const left = browserPairingDeadline - Date.now();
+        if (left <= 0) {
+          stopBrowserTimers();
+          browserPairingDeadline = 0;
+          if (!status?.configured) {
+            host.querySelector('#browserHint').textContent = '配对窗口已结束，请重新点击「允许连接」，再到扩展弹窗点击「连接 FoilPage」。';
+          }
+          return;
+        }
+        host.querySelector('#browserHint').textContent =
+          `配对窗口已开启（剩余 ${formatCountdown(left)}）：点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」，完成后此处自动刷新。`;
+      };
+      const startPairingWatch = (seconds = 300) => {
+        stopBrowserTimers();
+        browserPairingDeadline = Date.now() + Math.max(15, Number(seconds) || 300) * 1000;
+        updatePairingHint();
+        browserCountdownTimer = setInterval(updatePairingHint, 1000);
+        const poll = async () => {
+          if (AppState.currentView !== 'browser' || !panel.isConnected || Date.now() >= browserPairingDeadline) {
+            stopBrowserTimers();
+            return;
+          }
+          try {
+            const res = await AppApi.browserStatus();
+            if (AppState.currentView !== 'browser' || !panel.isConnected) { stopBrowserTimers(); return; }
+            if (res?.ok && res.running && res.configured) {
+              stopBrowserTimers();
+              browserPairingDeadline = 0;
+              await check();
+              toast('浏览器已配对完成');
+              return;
+            }
+          } catch (_) { /* Keep polling while window is open. */ }
+          browserPollTimer = setTimeout(poll, 2500);
+        };
+        browserPollTimer = setTimeout(poll, 2500);
+      };
+
       const check = async () => {
         const revision = ++checkRevision;
-        try { const result = await AppApi.browserStatus(); if (!isCurrent(revision)) return;
+        try {
+          const result = await AppApi.browserStatus();
+          if (!isCurrent(revision)) return;
           if (!result?.ok) throw new Error('browser status unavailable');
           status = result;
-          if (!stepChosen && status.configured && status.running) {step = 2; paintStep();}
+          const paired = !!status.running && !!status.configured;
           host.querySelector('#browserStatus').textContent = !status.running ? '本地服务未运行' : status.configured ? '浏览器已配对' : '等待浏览器配对';
-          host.querySelector('#browserHint').textContent = !status.running ? '开启本地服务后，再打开浏览器中的 FoilPage 扩展。' : status.configured ? '在视频页提交下载与转写；升级后刷新已打开的视频页。' : '先允许连接，再打开浏览器中的 FoilPage 扩展完成配对。';
-          host.querySelector('#browserDot').classList.toggle('on', !!status.running && !!status.configured);
-          host.querySelector('#pairBrowser').textContent = status.configured ? '重新配对' : '允许连接';
-          host.querySelector('#pairBrowser').dataset.serviceReady = String(!!status.running);
-          host.querySelector('#pairBrowser').disabled = pairingBusy || !status.running;
-          host.querySelector('#extensionPath').textContent = status.extension_dir || '';
-          host.querySelector('#extensionDir').disabled = !status.extension_dir;
-        } catch { if (isCurrent(revision)) {
-          host.querySelector('#browserStatus').textContent = '无法读取配对状态';
-          host.querySelector('#browserHint').textContent = '请确认本地服务正在运行，再检查一次。';
-          host.querySelector('#browserDot').classList.remove('on');
-          host.querySelector('#pairBrowser').disabled = true;
-          host.querySelector('#pairBrowser').dataset.serviceReady = 'false';
-        } }
+          if (paired) {
+            stopBrowserTimers();
+            browserPairingDeadline = 0;
+          }
+          if (!browserPairingDeadline) {
+            host.querySelector('#browserHint').textContent = !status.running
+              ? '开启本地服务后，再打开浏览器中的 FoilPage 扩展。'
+              : status.configured
+                ? '在视频页提交下载与转写；升级后刷新已打开的视频页。'
+                : '点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。';
+          }
+          host.querySelector('#browserDot').classList.toggle('on', paired);
+          step2Card?.classList.toggle('is-complete', paired);
+          pairBtn.textContent = status.configured ? '重新配对' : '允许连接';
+          pairBtn.className = status.configured ? 'btn ghost' : 'btn primary';
+          pairBtn.dataset.serviceReady = String(!!status.running);
+          pairBtn.disabled = pairingBusy || !status.running;
+          const dir = status.extension_dir || '';
+          host.querySelector('#extensionPath').textContent = dir;
+          extDirBtn.disabled = !dir;
+          copyPathBtn.disabled = !dir;
+        } catch {
+          if (isCurrent(revision)) {
+            host.querySelector('#browserStatus').textContent = '无法读取配对状态';
+            host.querySelector('#browserHint').textContent = '请确认本地服务正在运行，再检查一次。';
+            host.querySelector('#browserDot').classList.remove('on');
+            step2Card?.classList.remove('is-complete');
+            pairBtn.disabled = true;
+            pairBtn.dataset.serviceReady = 'false';
+          }
+        }
       };
+
       host.querySelector('#checkBrowser').onclick = check;
-      host.querySelector('#extensionDir').onclick = async () => {
-        try { if (status?.extension_dir) {const result = await AppApi.openDir(status.extension_dir); if (panel.isConnected && AppState.currentView === 'browser' && !result?.ok) toast(result?.error || '扩展目录无法打开', 'error');} }
-        catch (_) {if (panel.isConnected && AppState.currentView === 'browser') toast('扩展目录无法打开，请重试', 'error');}
+      copyPathBtn.onclick = () => {
+        if (status?.extension_dir) copyText(status.extension_dir, '已复制扩展目录路径');
+      };
+      extDirBtn.onclick = async () => {
+        try {
+          if (status?.extension_dir) {
+            const result = await AppApi.openDir(status.extension_dir);
+            if (panel.isConnected && AppState.currentView === 'browser' && !result?.ok) toast(result?.error || '扩展目录无法打开', 'error');
+          }
+        } catch (_) {
+          if (panel.isConnected && AppState.currentView === 'browser') toast('扩展目录无法打开，请重试', 'error');
+        }
       };
       host.querySelector('#openExtPage').onclick = async () => {
+        if (status?.extension_dir) {
+          try { await navigator.clipboard?.writeText?.(status.extension_dir); } catch (_) { /* Clipboard optional. */ }
+        }
         try {
           const res = await AppApi.openChromeExtensions();
           if (!res || !res.ok) toast((res && res.error) || '未能打开浏览器扩展页', 'error');
+          else if (status?.extension_dir) toast('已打开扩展页并复制路径（也可直接拖入扩展目录）');
         } catch { toast('未能打开浏览器扩展页', 'error'); }
       };
-      host.querySelector('#pairBrowser').onclick = async () => {
+      pairBtn.onclick = async () => {
         if (pairingBusy) return;
-        pairingBusy = true; host.querySelector('#pairBrowser').disabled = true;
-        try { const res = await AppApi.beginBrowserPairing(); if (!res?.ok) throw new Error(res?.error || '连接失败');
+        pairingBusy = true; pairBtn.disabled = true;
+        try {
+          const res = await AppApi.beginBrowserPairing();
+          if (!res?.ok) throw new Error(res?.error || '连接失败');
           if (AppState.currentView !== 'browser' || !panel.isConnected) return;
-          host.querySelector('#browserHint').textContent = '两分钟内打开浏览器中的 FoilPage 扩展（工具栏 FoilPage 图标），点击「一键配置 FoilPage」。';
-          toast('已允许浏览器连接');
-        } catch (e) { if (AppState.currentView === 'browser' && panel.isConnected) toast(e.message, 'error'); }
-        finally {pairingBusy = false; if (AppState.currentView === 'browser') {const current = document.getElementById('pairBrowser'); if (current) current.disabled = current.dataset.serviceReady !== 'true';}}
+          startPairingWatch(res.expires_in || 300);
+          toast('已允许浏览器连接，请到浏览器扩展点击「连接 FoilPage」');
+        } catch (e) {
+          if (AppState.currentView === 'browser' && panel.isConnected) toast(e.message, 'error');
+        } finally {
+          pairingBusy = false;
+          if (AppState.currentView === 'browser') {
+            const current = document.getElementById('pairBrowser');
+            if (current) current.disabled = current.dataset.serviceReady !== 'true';
+          }
+        }
       };
       await check();
     }
   }
-  return { render, beginNativeDrop, finishNativeDrop, showBrowserStep:index=>browserStepControl(index) };
+  return { render, beginNativeDrop, finishNativeDrop, showBrowserStep: () => {} };
 })();

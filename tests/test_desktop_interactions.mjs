@@ -215,8 +215,13 @@ test('native caption disables the mousemove fallback and avoids a second maximiz
 });
 test('video cards show media metadata, inaccessible files and a safe keyboard player',async()=>{
   const page=await open();try{
-    await page.locator('[data-page="videos"]').click();await page.waitForSelector('.video-card');assert.equal(await page.locator('.video-card').count(),3);
-    assert.deepEqual(await page.locator('.video-duration').allTextContents(),['3:04','1:01:01']);assert(await page.locator('.video-cover').nth(2).isDisabled());
+    await page.locator('[data-page="videos"]').click();await page.waitForSelector('.video-card');
+    assert.equal(await page.locator('.video-card').count(),2,'default view isolates missing files and shows playable videos');
+    assert.deepEqual(await page.locator('.video-duration').allTextContents(),['3:04','1:01:01']);
+    await page.locator('#videoAvailabilityFilter').selectOption('all');
+    assert.equal(await page.locator('.video-card').count(),3);
+    assert(await page.locator('.video-cover').nth(2).isDisabled());
+    await page.locator('#videoAvailabilityFilter').selectOption('available');
     await page.locator('.video-cover').first().focus();await page.keyboard.press('Enter');await page.waitForSelector('video.video-player');
     const video=page.locator('video');assert(await video.evaluate(node=>node.controls&&node.playsInline));assert.match(await video.getAttribute('src'),/^http:\/\/127\.0\.0\.1:/);
     await page.evaluate(()=>window.__testVideo=document.querySelector('video'));await page.keyboard.press('Escape');assert.equal(await page.locator('video').count(),0);
@@ -506,6 +511,32 @@ test('task action groups keep download recovery, transcription and cancellation 
     assert.deepEqual(await page.evaluate(() => __designCalls), [
       ['transcribe', 'dl:ready'], ['download-retry', ['dl:retry']], ['browser', 'dl:expired'], ['cancel', ['job:running']],
     ]);
+    assert.deepEqual(page.errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('frameless window mounts 8-direction resize handles and disables them when maximized or modal-blocked', async () => {
+  const page = await open({nativeChrome: true});
+  try {
+    const handles = page.locator('.window-resize-handle');
+    const se = page.locator('.window-resize-handle[data-resize-edge="se"]');
+    assert.equal(await handles.count(), 8);
+    assert.equal(await se.isVisible(), true);
+    await se.dispatchEvent('pointerdown', {button: 0, isPrimary: true});
+    assert.deepEqual(
+      await page.evaluate(() => __fixtureCallArgs.filter(c => c[0] === 'start_window_resize')),
+      [['start_window_resize', 'se']],
+    );
+    await page.evaluate(() => { window.__fixtureWindowChrome.maximized = true; __onState({window_chrome: {...window.__fixtureWindowChrome}}); });
+    assert.equal(await se.isVisible(), false);
+    await page.evaluate(() => { window.__fixtureWindowChrome.maximized = false; __onState({window_chrome: {...window.__fixtureWindowChrome}}); });
+    assert.equal(await se.isVisible(), true);
+    await page.evaluate(() => openModal('测试弹窗', '<p>禁用缩放柄</p>'));
+    assert.equal(await se.isVisible(), false);
+    await page.keyboard.press('Escape');
+    assert.equal(await se.isVisible(), true);
     assert.deepEqual(page.errors, []);
   } finally {
     await page.close();

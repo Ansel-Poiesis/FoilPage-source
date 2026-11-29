@@ -154,6 +154,9 @@ _MANIFEST_STRING_FIELDS = frozenset({
     "translation_status", "translation_direction", "translation_lang", "translation_source_tab",
     "translation_path", "translation_segments_path", "translation_error",
     "translation_run_id", "translation_source_revision", "translation_prompt_version",
+    "distill_status", "distill_mode", "distill_target_chars", "distill_profile",
+    "distill_path", "distill_run_id", "distill_source_tab", "distill_source_revision",
+    "distill_prompt_version", "distill_error",
 })
 # 保真降级只记录固定分类（编造数字 / 成稿过短），不接受任意文本。
 _FIDELITY_FALLBACK_REASONS = frozenset({"", "numbers", "short", "numbers+short"})
@@ -726,7 +729,7 @@ class QueueStore:
                 manifest = self._row_to_manifest(manifest_row) if manifest_row else None
                 has_text = row["raw_path"] or row["final_path"] or manifest and any(
                     manifest.get(key) for key in ("raw_path", "final_path", "segments_path", "translation_path",
-                                                  "translation_segments_path"))
+                                                  "translation_segments_path", "distill_path"))
                 if mode == "text" and not has_text:
                     self._conn.commit()
                     return False
@@ -745,7 +748,7 @@ class QueueStore:
                             )
                             if manifest is not None:
                                 metadata = {key: value for key, value in _manifest_metadata(manifest).items()
-                                            if not key.startswith("translation_")}
+                                            if not key.startswith("translation_") and not key.startswith("distill_")}
                                 metadata.update(segments_path="", text_outputs_cleared=True)
                                 self._conn.execute(
                                     """UPDATE manifests SET raw_path='', final_path='', metadata_json=?
@@ -789,7 +792,7 @@ class QueueStore:
             if not manifest.get("text_outputs_cleared"):
                 paths.extend(
                     (manifest["job_id"], manifest[key])
-                    for key in ("raw_path", "final_path", "segments_path", "translation_path", "translation_segments_path")
+                    for key in ("raw_path", "final_path", "segments_path", "translation_path", "translation_segments_path", "distill_path")
                     if manifest.get(key)
                 )
         return paths

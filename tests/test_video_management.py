@@ -186,3 +186,130 @@ def test_cancel_during_browser_validation_never_imports_or_enqueues(app, tmp_pat
     result = coordinator.submit_local_file(str(source), transcribe=True, download_id=row["id"], validate_media=True)
     assert result["job_id"] is None and controller.queue.list_jobs() == []
     assert controller.media.list_media() == [] and source.exists()
+
+
+def test_remove_missing_videos_cleans_only_missing_records_and_preserves_jobs(app, tmp_path):
+    controller, bridge = app
+    live_path, live_item = video(controller, tmp_path / "live", content=b"live-video-bytes")
+    gone_path, gone_item = video(controller, tmp_path / "gone", content=b"gone-video-bytes")
+    enq = controller.enqueue_media([gone_item["id"]])
+    job = controller.queue.claim_next("missing-fixture")
+    assert job is not None and job["id"] == enq.created[0]
+    raw_file = tmp_path / "out" / "done_raw.md"
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_file.write_text("已转写文稿", encoding="utf-8")
+    controller.queue.save_manifest(
+        {
+            "job_id": job["id"], "source_path": job["source_path"], "source_sha256": "gone-sha",
+            "backend": "local", "model": "tiny", "language": "zh", "duration_sec": 5.0,
+            "raw_path": str(raw_file), "final_path": str(raw_file),
+            "content_mode": "raw", "prompt_version": "v1", "created_at": job["created_at"],
+            "source_title": "已转写文稿",
+        },
+        worker_id="missing-fixture",
+    )
+    gone_path.unlink()
+    res = bridge.remove_missing_videos()
+    assert res["ok"] is True and res["removed"] == 1 and res["skipped"] == 0
+    assert [entry["id"] for entry in res["items"]] == [live_item["id"]]
+    assert live_path.exists()
+    assert controller.queue.get_job(job["id"]) is not None
+
+
+def test_relink_video_and_transcribe_video(app, tmp_path):
+    controller, bridge = app
+    orig_path, item = video(controller, tmp_path / "src", content=b"clip-video-bytes")
+    relocated = tmp_path / "moved" / "clip.mp4"
+    relocated.parent.mkdir(parents=True, exist_ok=True)
+    relocated.write_bytes(orig_path.read_bytes())
+    orig_path.unlink()
+    relinked = bridge.relink_video(item["id"], str(relocated))
+    assert relinked["ok"] is True and relinked["new_path"] == str(relocated.resolve())
+    assert relinked["items"][0]["available"] is True
+    # Guest mode allows local video transcription without cloud login.
+    queued = bridge.transcribe_video(item["id"])
+    assert queued["ok"] is True, queued
+    assert len(queued["created"]) == 1
+
+
+def test_batch_transcribe_and_batch_delete_videos(app, tmp_path):
+    controller, bridge = app
+    _, item_a = video(controller, tmp_path / "a", content=b"video-a")
+    _, item_b = video(controller, tmp_path / "b", content=b"video-b")
+    _, item_c = video(controller, tmp_path / "c", content=b"video-c")
+    res = bridge.batch_transcribe_videos([item_a["id"], item_b["id"], "missing-id"])
+    assert res["ok"] is True and len(res["created"]) == 2 and res["failed"] == 1
+    # Active (pending) videos are protected from deletion while idle video c is deleted.
+    del_res = bridge.batch_delete_videos([item_a["id"], item_c["id"]])
+    assert del_res["ok"] is True and del_res["removed"] == 1 and del_res["skipped"] == 1
+    remaining_ids = {entry["id"] for entry in bridge.get_downloaded_videos()["items"]}
+    assert remaining_ids == {item_a["id"], item_b["id"]}
+
+
+def test_export_documents_zip_markdown_and_plain_text(app, tmp_path):
+    import zipfile
+
+    controller, bridge = app
+    _, item = video(controller, tmp_path / "exp", content=b"video-export")
+    enq = controller.enqueue_media([item["id"]])
+    job = controller.queue.claim_next("export-fixture")
+    assert job is not None and job["id"] == enq.created[0]
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_file = out_dir / "doc_final.md"
+    distill_file = out_dir / "doc_distill.md"
+    final_file.write_text("# 一级标题\n\n这是**加粗**和[链接](https://example.com)正文。\n", encoding="utf-8")
+    distill_file.write_text("## 精华要点\n- 第一条\n- 第二条\n", encoding="utf-8")
+    controller.queue.save_manifest(
+        {
+            "job_id": job["id"], "source_path": job["source_path"], "source_sha256": "exp-sha",
+            "backend": "local", "model": "tiny", "language": "zh", "duration_sec": 12.0,
+            "raw_path": str(final_file), "final_path": str(final_file),
+            "distill_path": str(distill_file), "distill_mode": "essence",
+            "content_mode": "raw", "prompt_version": "v1", "created_at": job["created_at"],
+            "source_title": "测试导出文稿",
+        },
+        worker_id="export-fixture",
+    )
+    md_zip = tmp_path / "export_md.zip"
+    res_md = bridge.export_documents_zip([f"job:{job['id']}"], str(md_zip), plain_text=False)
+    assert res_md["ok"] is True and res_md["count"] == 2
+    with zipfile.ZipFile(md_zip) as zf:
+        names = set(zf.namelist())
+        assert "测试导出文稿.md" in names and "测试导出文稿_精简稿.md" in names
+        assert "**加粗**" in zf.read("测试导出文稿.md").decode("utf-8")
+
+    txt_zip = tmp_path / "export_txt.zip"
+    res_txt = bridge.export_documents_zip([], str(txt_zip), plain_text=True)
+    assert res_txt["ok"] is True and res_txt["count"] == 2
+    with zipfile.ZipFile(txt_zip) as zf:
+        plain = zf.read("测试导出文稿.txt").decode("utf-8")
+        assert "**" not in plain and "# " not in plain
+        assert "一级标题" in plain and "加粗" in plain and "链接" in plain
+
+
+def test_download_and_launch_update_guards_untrusted_url_and_sha_mismatch(app, monkeypatch):
+    import io
+    import urllib.request
+
+    _, bridge = app
+    bad_host = bridge.download_and_launch_update("https://evil.example/FoilPage-Setup-1.0.0.exe")
+    assert bad_host["ok"] is False and "受信任" in bad_host["error"]
+    bad_ext = bridge.download_and_launch_update(
+        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/v0.1.8/script.bat"
+    )
+    assert bad_ext["ok"] is False
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=45: _FakeResp(b"fake-installer-bytes"))
+    mismatch = bridge.download_and_launch_update(
+        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/v0.1.8/FoilPage-Setup-0.1.8.exe",
+        expected_sha256="0" * 64,
+    )
+    assert mismatch["ok"] is False and "SHA-256" in mismatch["error"]

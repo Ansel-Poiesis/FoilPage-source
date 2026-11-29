@@ -28,7 +28,11 @@ def synchronize(root: Path, version: str | None = None, channel: str | None = No
     native = ", ".join(version.split(".")) + ", 0"
     rules = {
         "README.md": [(r'源码版本 \*\*[^*]+\*\*', f'源码版本 **{version}**'),
-                      (r'^git checkout v\d+\.\d+\.\d+$', f'git checkout v{version}')],
+                      (r'^git checkout v\d+\.\d+\.\d+$', f'git checkout v{version}'),
+                      (r'FoilPage-Setup-\d+\.\d+\.\d+\.exe', f'FoilPage-Setup-{version}.exe')],
+        "README.en.md": [(r'Source version \*\*[^*]+\*\*', f'Source version **{version}**'),
+                         (r'^git checkout v\d+\.\d+\.\d+$', f'git checkout v{version}'),
+                         (r'FoilPage-Setup-\d+\.\d+\.\d+\.exe', f'FoilPage-Setup-{version}.exe')],
         "package.json": [(r'^  "version": "[^"]+"', f'  "version": "{version}"')],
         "package-lock.json": [(r'^  "version": "[^"]+"', f'  "version": "{version}"'),
                               (r'("": \{[\s\S]*?"version": ")[^"]+("[\s,])', rf'\g<1>{version}\g<2>')],

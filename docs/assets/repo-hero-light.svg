@@ -1,0 +1,66 @@
+<!-- Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="580" viewBox="0 0 1280 580" role="img" aria-labelledby="title desc">
+<title id="title">FoilPage — 把视频折进文字，再展开阅读。</title>
+<desc id="desc">纸页与声波组成的浅色森林绿产品主视觉：Windows 本地免登录转写、AI 精华提炼、浏览器扩展与 Agent MCP。</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#f2f5ee"/>
+    <stop offset="100%" stop-color="#e3ebe0"/>
+  </linearGradient>
+  <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+    <path d="M32 0H0V32" fill="none" stroke="#b9cab9" stroke-width="0.7"/>
+  </pattern>
+  <filter id="shadow" x="-25%" y="-25%" width="160%" height="170%">
+    <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#193d28" flood-opacity="0.14"/>
+  </filter>
+  <filter id="cardShadow" x="-25%" y="-25%" width="160%" height="170%">
+    <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#153522" flood-opacity="0.22"/>
+  </filter>
+</defs>
+<rect width="1280" height="580" rx="20" fill="url(#bg)"/>
+<rect width="1280" height="580" rx="20" fill="url(#grid)" opacity="0.45"/>
+<rect x="0.75" y="0.75" width="1278.5" height="578.5" rx="19.25" fill="none" stroke="#cddacc" stroke-width="1.5"/>
+
+<g font-family="Segoe UI,Microsoft YaHei,PingFang SC,sans-serif" fill="#173e2a">
+  <text x="72" y="76" font-size="14" font-weight="600" letter-spacing="3.2" fill="#3a6349">LOCAL FIRST · LASTING WORDS</text>
+  <text x="68" y="196" font-size="94" font-weight="700" letter-spacing="-4.5">FoilPage</text>
+  <text x="74" y="264" font-size="34" font-weight="600">把视频折进文字，再展开阅读。</text>
+  <text x="74" y="316" font-size="19" fill="#46614d">本地免登录转写 · AI 精华与按字数改写 · 浏览器伴侣 · Agent MCP</text>
+  <path d="M74 358h470" stroke="#a6bda8" stroke-width="1.2"/>
+
+  <g font-size="14" font-weight="600">
+    <rect x="74" y="388" width="104" height="34" rx="17" fill="#245539"/>
+    <text x="126" y="410" text-anchor="middle" fill="#f7fbf6">MPL-2.0</text>
+    <rect x="190" y="388" width="144" height="34" rx="17" fill="#dce7db" stroke="#b6ccb7"/>
+    <text x="262" y="410" text-anchor="middle" fill="#1e4931">免登录本地无限</text>
+    <rect x="346" y="388" width="150" height="34" rx="17" fill="#dce7db" stroke="#b6ccb7"/>
+    <text x="421" y="410" text-anchor="middle" fill="#1e4931">Windows 10 / 11</text>
+  </g>
+
+  <text x="74" y="518" font-size="14" fill="#4d6854">foilpage.keeppoiesis.com  ·  by Ansel</text>
+</g>
+
+<!-- Paper manuscript sheet -->
+<g filter="url(#shadow)" transform="translate(762 56) rotate(6 172 228)">
+  <rect width="348" height="456" rx="10" fill="#fffdf6" stroke="#dce4d8" stroke-width="1.5"/>
+  <rect x="28" y="36" width="136" height="12" rx="6" fill="#245539" opacity="0.88"/>
+  <rect x="28" y="60" width="234" height="8" rx="4" fill="#c7d5c6"/>
+  <g stroke="#d3dfd1" stroke-width="2">
+    <path d="M28 112h292M28 148h292M28 184h292M28 220h292M28 256h292M28 292h292M28 328h292M28 364h292M28 400h210"/>
+  </g>
+  <rect x="28" y="106" width="194" height="6" rx="3" fill="#3a6b4d"/>
+  <rect x="28" y="142" width="256" height="6" rx="3" fill="#3a6b4d" opacity="0.85"/>
+  <rect x="28" y="178" width="214" height="6" rx="3" fill="#3a6b4d" opacity="0.72"/>
+  <rect x="28" y="248" width="110" height="22" rx="11" fill="#e6f0e5"/>
+  <text x="83" y="263" text-anchor="middle" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="11" font-weight="600" fill="#245539">精简稿 · 800字</text>
+</g>
+
+<!-- Floating acoustic waveform ribbon -->
+<g filter="url(#cardShadow)" transform="translate(652 332) rotate(-7 220 72)">
+  <rect width="444" height="136" rx="14" fill="#214d35"/>
+  <rect x="1" y="1" width="442" height="134" rx="13" fill="none" stroke="#45785b" stroke-width="1.2"/>
+  <g stroke="#bfe6c2" stroke-width="4.2" stroke-linecap="round">
+    <path d="M38 61v14M53 52v32M68 40v56M83 27v82M98 46v44M113 55v26M128 39v58M143 19v98M158 31v74M173 51v34M188 58v20M203 46v44M218 33v70M233 49v38M248 58v20M263 42v52M278 25v86M293 41v54M308 55v26M323 48v40M338 32v72M353 44v48M368 54v28M383 61v14M398 54v28"/>
+  </g>
+</g>
+</svg>
