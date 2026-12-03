@@ -10,6 +10,22 @@
   // 只在顶层页面运行（iframe 内不注入，与抖音 content.js 一致）。
   if (window.top !== window) return;
 
+  const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
+  let disposed = false;
+  const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
+  try { globalThis.__shengjianBiliCleanup?.(); } catch { /* ignore */ }
+  try {
+    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
+        detail: { platform: "bilibili", epoch: SCRIPT_EPOCH },
+      }));
+    }
+  } catch { /* ignore in minimal test sandboxes */ }
+  try {
+    document.querySelectorAll?.(".shengjian-bili-host, .shengjian-bili-pill")?.forEach?.((el) => el.remove());
+  } catch { /* ignore */ }
+
   const VIDEO_PATH = /^\/(?:video|bangumi\/play)\/([A-Za-z0-9]+)/;
   const LIST_PATH = /^\/(?:list|medialist\/play)\//;
   const BVID_RE = /\b(BV[0-9A-Za-z]{10})\b/;
@@ -401,15 +417,135 @@
   }
 
   function findPlayerMount() {
-    // 只选择播放器的外层容器。过去的通配选择器会命中播放器内部的
-    // 控件节点，导致工具条被插入进视频层并覆盖进度条。
-    const candidates = Array.from(document.querySelectorAll(
-      "#bilibili-player, #bilibiliPlayer, #playerWrap, .player-wrap, .bpx-player-container"
-    ));
-    return candidates.find((el) => {
-      const rect = el.getBoundingClientRect?.();
-      return rect && rect.width > 300 && rect.height > 160;
-    }) || candidates[0] || null;
+    // 按精确优先级查找播放器本体容器：绝不能把外层 .player-wrap 与
+    // #bilibili-player 放进同一次 querySelectorAll（DOM 文档序会先命中祖先
+    // .player-wrap，导致按钮错位到播放器外框之上）。
+    const selectorGroups = [
+      "#bilibili-player, #bilibiliPlayer",
+      "#playerWrap, .bpx-player-container",
+      ".player-wrap",
+    ];
+    for (const selector of selectorGroups) {
+      const candidates = Array.from(document.querySelectorAll(selector));
+      const visible = candidates.find((el) => {
+        const rect = el.getBoundingClientRect?.();
+        return rect && rect.width > 300 && rect.height > 160;
+      });
+      if (visible) return visible;
+    }
+    return document.querySelector("#bilibili-player, #bilibiliPlayer, #playerWrap, .bpx-player-container, .player-wrap");
+  }
+
+  function collectOccupiedIntervals(bottom, left, right, host) {
+    const obstacles = [];
+    const pushRect = (r) => {
+      if (r && r.width > 1 && r.height > 1) obstacles.push([r.left, r.right]);
+    };
+    const isRendered = (el) => {
+      if (!el || el === host) return false;
+      try {
+        const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+        if (cs && cs.display === "none") return false;
+      } catch { /* ignore */ }
+      return true;
+    };
+    const collectGroup = (group) => {
+      if (!isRendered(group)) return;
+      pushRect(group.getBoundingClientRect?.());
+      const sub = Array.from(group.children || []);
+      for (const child of sub) {
+        if (!isRendered(child)) continue;
+        pushRect(child.getBoundingClientRect?.());
+      }
+    };
+    const collectObstacleSubtree = (node, depth = 0) => {
+      if (!isRendered(node) || depth > 4) return;
+      const r = node.getBoundingClientRect?.();
+      if (!r || r.width <= 1 || r.height <= 1) return;
+      const children = Array.from(node.children || []);
+      if (!children.length) {
+        // 仅空白占位节点不视为障碍；带文本或表单/按钮控件才计入占用区间。
+        const tag = String(node.tagName || "").toUpperCase();
+        const text = String(node.textContent || "").trim();
+        if (text || ["INPUT", "BUTTON", "SVG", "CANVAS", "IMG", "A", "SELECT", "TEXTAREA"].includes(tag)) {
+          obstacles.push([r.left, r.right]);
+        }
+        return;
+      }
+      for (const child of children) collectObstacleSubtree(child, depth + 1);
+    };
+    collectGroup(left);
+    collectGroup(right);
+    for (const child of Array.from(bottom?.children || [])) {
+      if (child === left || child === right || child === host) continue;
+      collectObstacleSubtree(child, 0);
+    }
+    obstacles.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const interval of obstacles) {
+      if (!merged.length || interval[0] > merged[merged.length - 1][1]) {
+        merged.push([interval[0], interval[1]]);
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], interval[1]);
+      }
+    }
+    return merged;
+  }
+
+  function findBottomFreeSlot(bottom, left, right, host) {
+    if (!bottom || !left || !right) return null;
+    const bottomStyle = typeof getComputedStyle === "function" ? getComputedStyle(bottom) : null;
+    // B 站原生控件栏自动隐藏时会切换 visibility:hidden；这里只排除 display:none，
+    // 让按钮随原生底栏自然显隐，不再在鼠标移出时跳出到播放器上方或页面角落。
+    if (bottomStyle && bottomStyle.display === "none") return null;
+    const br = bottom.getBoundingClientRect?.();
+    const lr = left.getBoundingClientRect?.();
+    const rr = right.getBoundingClientRect?.();
+    if (!br || !lr || !rr) return null;
+    // 拦截尚未完成布局的 0 高度/0 宽度瞬态（如 B 站水合首帧）。
+    if (br.width < 260 || br.height < 20 || lr.width <= 0 || rr.width <= 0) return null;
+    // 按两个按钮本身实际渲染宽度计算所需空间，绝不复用 .above-player 整行宽度（否则
+    // 一旦退到播放器上方就永远无法迁回原生底栏）。
+    const buttons = Array.from(host?.querySelectorAll?.(".shengjian-bili-button") || []);
+    const buttonsWidth = buttons.reduce((sum, btn) => sum + (btn.getBoundingClientRect?.().width || 0), 0)
+      + Math.max(0, buttons.length - 1) * 4;
+    const hostWidth = Math.max(128, Math.ceil(buttonsWidth > 40 ? buttonsWidth : 128));
+    const pad = 8;
+    const minLeft = br.left + pad;
+    const maxRight = br.right - pad;
+    const occupied = collectOccupiedIntervals(bottom, left, right, host);
+    let cursor = minLeft;
+    let best = null;
+    for (const [oLeft, oRight] of occupied) {
+      const gapStart = cursor;
+      const gapEnd = Math.min(maxRight, oLeft - pad);
+      if (gapEnd - gapStart >= hostWidth) {
+        best = { left: gapStart, right: gapEnd };
+      }
+      cursor = Math.max(cursor, oRight + pad);
+    }
+    if (maxRight - cursor >= hostWidth) {
+      best = { left: cursor, right: maxRight };
+    }
+    if (!best) return null;
+    // 优先紧贴右侧控件左缘定位（用 right 锚定，缩放时不会撞进右侧画质/音量/全屏按钮）。
+    const rightOffset = Math.max(pad, Math.round(br.right - best.right));
+    return { rightOffset, bottomStyle };
+  }
+
+  let resizeObserver = null;
+  let observedTargets = [];
+  function observePlayerLayout(player, bottom) {
+    if (typeof ResizeObserver !== "function") return;
+    const targets = [player, bottom].filter(Boolean);
+    if (targets.length === observedTargets.length && targets.every((t, i) => t === observedTargets[i])) return;
+    resizeObserver?.disconnect?.();
+    observedTargets = targets;
+    if (!targets.length) return;
+    resizeObserver = new ResizeObserver(() => queueCheck());
+    for (const target of targets) {
+      try { resizeObserver.observe(target); } catch { /* ignore */ }
+    }
   }
 
   function ensureControls() {
@@ -436,62 +572,56 @@
       if (host.parentElement !== body) body.append?.(host);
       host.className = "shengjian-bili-host fallback-floating";
       host.style?.removeProperty?.("left");
+      host.style?.removeProperty?.("right");
       host.style?.removeProperty?.("width");
       host.style?.removeProperty?.("margin-left");
       return true;
     }
     const bottom = player.querySelector(".bpx-player-control-bottom");
+    observePlayerLayout(player, bottom);
     const left = bottom?.querySelector(".bpx-player-control-bottom-left");
     const right = bottom?.querySelector(".bpx-player-control-bottom-right");
-    const lr = left?.getBoundingClientRect();
-    const rr = right?.getBoundingClientRect();
-    const br = bottom?.getBoundingClientRect();
-    const bottomStyle = bottom && typeof getComputedStyle === "function" ? getComputedStyle(bottom) : null;
-    const bottomUsable = Boolean(bottomStyle) && bottomStyle.display !== "none" && bottomStyle.visibility !== "hidden";
-    const candidateLeft = rr && br ? Math.round(rr.left - br.left - 136) : -1;
-    // Only occupy measured free space between native controls, below the
-    // seek bar. Guard against zero-width / pre-layout transient rects.
-    const gap = Boolean(
-      bottomUsable && lr && rr && br
-      && br.width > 0 && br.height > 0 && lr.width > 0 && rr.width > 0
-      && rr.left - lr.right >= 148
-      && candidateLeft >= Math.round(lr.right - br.left) + 6,
-    );
-    if (gap) {
+    const slot = findBottomFreeSlot(bottom, left, right, host);
+    if (slot) {
       if (pill?.parentElement === host) player.parentElement.insertBefore(pill, player);
       if (host.parentElement !== bottom) bottom.insertBefore(host, right);
       host.className = "shengjian-bili-host in-controls";
       host.style.removeProperty("width");
       host.style.removeProperty("margin-left");
-      if (bottomStyle?.position === "static") bottom.style.position = "relative";
-      host.style.left = candidateLeft + "px";
-    } else {
-      if (host.parentElement !== player.parentElement || host.nextElementSibling !== player) player.parentElement.insertBefore(host, player);
-      if (pill?.parentElement === player.parentElement) host.prepend(pill);
-      host.className = "shengjian-bili-host above-player";
       host.style.removeProperty("left");
-      const rect = player.getBoundingClientRect();
-      const parentRect = player.parentElement.getBoundingClientRect();
-      const inset = parseFloat(getComputedStyle(player.parentElement).paddingLeft) || 0;
-      if (rect.width > 0) {
-        host.style.setProperty("width", Math.round(rect.width) + "px", "important");
-        host.style.setProperty("margin-left", Math.max(0, Math.round(rect.left - parentRect.left - inset)) + "px", "important");
-      } else {
-        host.style.removeProperty("width");
-        host.style.removeProperty("margin-left");
-      }
+      if (slot.bottomStyle?.position === "static") bottom.style.position = "relative";
+      host.style.right = slot.rightOffset + "px";
+      return true;
     }
-    // 实测可见性兜底：若页面父容器 overflow:hidden 或高度折叠导致按钮不可见，
-    // 降级到页面级浮动位，避免出现「单条视频无按钮、刷新后恢复」。
+    if (host.parentElement !== player.parentElement || host.nextElementSibling !== player) player.parentElement.insertBefore(host, player);
+    if (pill?.parentElement === player.parentElement) host.prepend(pill);
+    host.className = "shengjian-bili-host above-player";
+    host.style.removeProperty("left");
+    host.style.removeProperty("right");
+    const rect = player.getBoundingClientRect();
+    const parentRect = player.parentElement.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(player.parentElement).paddingLeft) || 0;
+    if (rect.width > 0) {
+      host.style.setProperty("width", Math.round(rect.width) + "px", "important");
+      host.style.setProperty("margin-left", Math.max(0, Math.round(rect.left - parentRect.left - inset)) + "px", "important");
+    } else {
+      host.style.removeProperty("width");
+      host.style.removeProperty("margin-left");
+    }
+    // 仅在播放器可见且 above-player 确实被父容器 overflow/高度压扁成不可见时，
+    // 才降级到页面级浮动位；绝不对 in-controls 触发误降级。
     try {
       const bodyW = document.body?.getBoundingClientRect?.().width || 0;
-      if (bodyW > 0) {
+      const playerOnScreen = rect && rect.width >= 160 && rect.height >= 120
+        && rect.bottom > 0 && rect.top < (window.innerHeight || 9999);
+      if (bodyW > 0 && playerOnScreen) {
         const hr = host.getBoundingClientRect();
         if (hr.width < 16 || hr.height < 12) {
           const body = document.body || document.documentElement;
           if (body && host.parentElement !== body) body.append(host);
           host.className = "shengjian-bili-host fallback-floating";
           host.style.removeProperty("left");
+          host.style.removeProperty("right");
           host.style.removeProperty("width");
           host.style.removeProperty("margin-left");
         }
@@ -521,8 +651,27 @@
   }
   let lastKey = `${location.pathname || ""}${location.search || ""}|${videoIdFromLocation()}`;
   let checkScheduled = false;
+  let checkTimer = null;
+  let observer = null;
+  const teardown = () => {
+    if (disposed) return;
+    disposed = true;
+    clearPillTimers();
+    if (checkTimer != null) clearInterval(checkTimer);
+    observer?.disconnect?.();
+    resizeObserver?.disconnect?.();
+    observedTargets = [];
+    window.removeEventListener?.("popstate", queueCheck);
+    window.removeEventListener?.("hashchange", queueCheck);
+    window.removeEventListener?.("pageshow", queueCheck);
+    window.removeEventListener?.("resize", queueCheck);
+    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
+    document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+  };
   const check = () => {
     checkScheduled = false;
+    if (disposed || isContextInvalidated()) { teardown(); return; }
     const currentId = videoIdFromLocation();
     const key = `${location.pathname || ""}${location.search || ""}|${currentId}`;
     if (key !== lastKey) {
@@ -537,26 +686,22 @@
     restoreTaskFeedback();
   };
   const queueCheck = () => {
+    if (disposed || isContextInvalidated()) { teardown(); return; }
     if (checkScheduled) return;
     checkScheduled = true;
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
     else setTimeout(check, 16);
   };
-  check();
-  setInterval(check, 1000);
-  new MutationObserver(queueCheck).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
-  window.addEventListener("popstate", queueCheck, { passive: true });
-  window.addEventListener("hashchange", queueCheck, { passive: true });
-  window.addEventListener("pageshow", queueCheck, { passive: true });
-  window.addEventListener("resize", queueCheck, { passive: true });
-  document.addEventListener?.("visibilitychange", () => {
+  const onVisibilityChange = () => {
     if (!document.hidden) queueCheck();
-  }, { passive: true });
-
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  };
+  const onSuperseded = (event) => {
+    if (event?.detail?.platform === "bilibili" && event?.detail?.epoch !== SCRIPT_EPOCH) {
+      teardown();
+    }
+  };
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (disposed || isContextInvalidated()) { teardown(); return undefined; }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
       feedbackRevision++;
@@ -564,7 +709,22 @@
       sendResponse?.({ ok: true });
     }
     return undefined;
+  };
+  check();
+  checkTimer = setInterval(check, 1000);
+  observer = new MutationObserver(queueCheck);
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
   });
+  window.addEventListener("popstate", queueCheck, { passive: true });
+  window.addEventListener("hashchange", queueCheck, { passive: true });
+  window.addEventListener("pageshow", queueCheck, { passive: true });
+  window.addEventListener("resize", queueCheck, { passive: true });
+  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
+  document.addEventListener?.("visibilitychange", onVisibilityChange, { passive: true });
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  globalThis.__shengjianBiliCleanup = teardown;
 
   // Test/diagnostics hook（与 content.js 一致，Node vm 可用）。
   globalThis.__shengjianBiliInternals = {

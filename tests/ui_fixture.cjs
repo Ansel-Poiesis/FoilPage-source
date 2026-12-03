@@ -190,7 +190,14 @@ module.exports = function installMock(options = {}) {
         get_video_preview:async id=>{
           if(options.previewDelay) await new Promise(resolve=>setTimeout(resolve,options.previewDelay));
           if(options.previewFail) return {ok:false,error:'视频文件已移除'};
-          return {ok:true,title:videoItems.find(item=>item.id===id)?.title || '视频',preview_url:options.previewUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4',mime_type:'video/mp4'};
+          const meta = options.previewMeta || {};
+          return {
+            ok:true,
+            title:videoItems.find(item=>item.id===id)?.title || '视频',
+            preview_url:options.previewUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4',
+            mime_type:'video/mp4',
+            ...meta,
+          };
         },
         get_documents:()=>docs,
         get_tag_index:()=>[{tag:'阅读',count:9}],

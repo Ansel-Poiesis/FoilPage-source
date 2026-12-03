@@ -3,9 +3,15 @@
 import { getToken, health, pair, request, setup } from "./api.js";
 import { progressFor, progressLabelFor } from "./popup-model.js";
 
+if (location.protocol === "http:" || location.protocol === "https:") {
+  document.documentElement.classList.add("is-embedded-viewport");
+}
+
 const {TERMINAL, needsDesktopConnection} = globalThis.FoilPageContract;
 const $ = (selector) => document.querySelector(selector);
+const MAX_VISIBLE_JOBS = 3;
 let connectionMode = "checking";
+let connectionEpoch = 0;
 let checking = false;
 
 function showConnection(state, message) {
@@ -29,6 +35,7 @@ function showOpenAction(desktopRunning) {
 function showConnectionRecovery(message, desktopRunning, needsPairing = false) {
   connectionMode = needsPairing ? "pairing" : "offline";
   showConnection("error", "未连接");
+  $("#openDesktopQuick").hidden = true;
   $("#connectionPanel").hidden = false;
   $("#connectionHeading").textContent = needsPairing ? "在桌面端确认连接" : "恢复桌面连接";
   $("#message").textContent = message;
@@ -63,11 +70,15 @@ async function checkConnection() {
     await request(statusPath, { method: "OPTIONS" });
     await request(statusPath);
     connectionMode = "online";
+    connectionEpoch += 1;
+    stopLaunchReconnect();
     showConnection("online", "已连接");
+    $("#openDesktopQuick").hidden = false;
     $("#connectionPanel").hidden = true;
     $("#openApp").hidden = true;
     $("#launchApp").hidden = true;
-    await Promise.all([loadJobs(), detectCurrentPage()]);
+    chrome.runtime.sendMessage({ type: "shengjian-desktop-online" })?.catch?.(() => {});
+    await Promise.all([loadJobs({ fresh: true }), detectCurrentPage()]);
     return true;
   } catch (error) {
     const pairingRequired = needsDesktopConnection(error.code);
@@ -91,33 +102,62 @@ if (/^\d+(?:\.\d+){0,3}$/.test(version)) {
   $("#extensionVersion").hidden = false;
 }
 
+let pendingReloadMeta = null;
+
 async function noteVersion(health) {
   const el = $("#versionNote");
+  const textEl = $("#versionNoteText");
+  const reloadBtn = $("#reloadExtension");
   el.hidden = true;
+  reloadBtn.hidden = true;
+  pendingReloadMeta = null;
   try {
     const mine = version;
     const latest = String(health?.extension_latest || "");
+    const contentRevision = String(health?.extension_revision || "");
     if (!/^\d+(?:\.\d+){0,3}$/.test(mine) || !/^\d+(?:\.\d+){0,3}$/.test(latest)) {
       return;
     }
-    const next = latest.split('.').map(Number), current = mine.split('.').map(Number);
+    const next = latest.split(".").map(Number), current = mine.split(".").map(Number);
     let order = 0;
     for (let i = 0; i < 4; i++) {
       if ((next[i] || 0) === (current[i] || 0)) continue;
       order = (next[i] || 0) > (current[i] || 0) ? 1 : -1; break;
     }
-    if (!order) return;
-    if (order < 0) el.textContent = `扩展 ${mine}，桌面 ${latest}。版本不一致，请加载随当前 FoilPage 安装的扩展目录。`;
-    else {
+    if (!order) {
+      if (!contentRevision) return;
+      let storedRevision = "";
+      try {
+        const saved = await chrome.storage.local.get("shengjianExtensionRevision");
+        storedRevision = String(saved.shengjianExtensionRevision || "");
+      } catch { return; }
+      if (!storedRevision || storedRevision === contentRevision) return;
+      textEl.textContent = `扩展 ${mine} 有新修订。关闭弹窗后，空闲时尝试重载，或点右侧按钮立即应用。`;
+      pendingReloadMeta = { latest, revision: contentRevision };
+      reloadBtn.textContent = "立即重载";
+      reloadBtn.removeAttribute("aria-disabled");
+      reloadBtn.hidden = false;
+      el.hidden = false;
+      return;
+    }
+    if (order < 0) {
+      textEl.textContent = `扩展 ${mine}，桌面 ${latest}。版本不一致，请加载随当前 FoilPage 安装的扩展目录。`;
+    } else {
       let attempted = false;
       try {
-        const saved = await chrome.storage.local.get('shengjianSelfReloadTarget');
+        const saved = await chrome.storage.local.get("shengjianSelfReloadTarget");
         const target = saved.shengjianSelfReloadTarget;
         attempted = target?.from === mine && target?.to === latest;
       } catch { /* Version guidance remains available when local storage is busy. */ }
-      el.textContent = attempted
+      textEl.textContent = attempted
         ? `扩展 ${mine}，桌面 ${latest}。尚未切换到新版，请从 FoilPage 重新加载固定扩展目录。`
         : `扩展 ${mine}，桌面 ${latest}。关闭弹窗后，空闲时尝试重载；随后刷新视频页。`;
+      if (!attempted) {
+        pendingReloadMeta = { latest, revision: contentRevision };
+        reloadBtn.textContent = "立即重载";
+        reloadBtn.removeAttribute("aria-disabled");
+        reloadBtn.hidden = false;
+      }
     }
     el.hidden = false;
   } catch { el.hidden = true; }
@@ -160,6 +200,7 @@ async function detectCurrentPage() {
     $("#pageActions").hidden = !platform;
     $("#pageHint").hidden = Boolean(platform);
     $("#pageState").hidden = true;
+    panel.classList.toggle("is-idle", !platform);
     const title = tab?.title?.replace(/\s*[-_]\s*(YouTube|哔哩哔哩|抖音).*$/u, "").trim() || "当前视频";
     $("#pageDesc").textContent = platform ? title : "当前标签页没有可提交的视频";
     $("#pageDesc").title = platform ? title : "";
@@ -288,11 +329,23 @@ function renderJobs(jobs) {
   const pendingDownloads = new Set(active.filter(job => !job.download_complete && job.url).map(job => job.url));
   const history = jobs.filter(job => terminal.has(job.status)
     && !(job.status === "failed" && !job.download_complete && pendingDownloads.has(job.url)));
-  const visible = [...active, ...history].slice(0, 5);
+  const visible = [...active, ...history].slice(0, MAX_VISIBLE_JOBS);
   const count = $("#jobsCount");
   count.hidden = jobs.length === 0;
   const total = active.length + history.length;
   count.textContent = total > visible.length ? `${visible.length} / ${total} 项` : `${visible.length} 项`;
+  const overflow = $("#jobsOverflow");
+  const hiddenCount = Math.max(0, total - visible.length);
+  if (hiddenCount > 0) {
+    const canOpen = connectionMode === "online";
+    overflow.dataset.clickable = String(canOpen);
+    overflow.textContent = canOpen
+      ? `还有 ${hiddenCount} 项 · 在 FoilPage 查看全部 ↗`
+      : `仅显示最近 ${MAX_VISIBLE_JOBS} 条（另有 ${hiddenCount} 项）`;
+    overflow.hidden = false;
+  } else {
+    overflow.hidden = true;
+  }
   for (const [index, job] of visible.entries()) {
     const row = rows.get(job.id) || createJobRow(job.id);
     rows.delete(job.id);
@@ -307,9 +360,10 @@ function renderJobs(jobs) {
   }
 }
 
-function showJobsStatus(message, error = false) {
+function showJobsStatus(message, error = false, notice = false) {
   const status = $("#jobsStatus");
   status.classList.toggle("is-error", error);
+  status.classList.toggle("is-notice", notice && !error);
   setText(status, message);
 }
 
@@ -336,10 +390,14 @@ async function cancelJob(id) {
   }
 }
 
-function loadJobs() {
-  if (jobLoad) return jobLoad;
+function loadJobs({ fresh = false } = {}) {
+  if (jobLoad) {
+    if (!fresh) return jobLoad;
+    return jobLoad.then(() => loadJobs());
+  }
   $("#jobsPanel").hidden = false;
   if (!lastJobs && !$("#jobsStatus").textContent) showJobsStatus("正在读取任务…");
+  const epochAtStart = connectionEpoch;
   jobLoad = (async () => {
     try {
       const data = await chrome.runtime.sendMessage({ type: "shengjian-authorized-status" });
@@ -351,8 +409,10 @@ function loadJobs() {
       }
       renderJobs(lastJobs);
       if (data.connection === "offline") {
+        // 如果本次状态读取发起于刚连通之前，绝不能用过期的 offline 回执把刚连通的界面打回未连接。
+        if (epochAtStart !== connectionEpoch) return;
         if (connectionMode === "online") showConnectionRecovery("打开 FoilPage，连接恢复后可查看桌面任务。", false);
-        showJobsStatus("离线 · 仅显示此浏览器保存的任务");
+        showJobsStatus("离线 · 仅显示此浏览器保存的任务", false, true);
       } else {
         showJobsStatus(lastJobs.length ? "" : "还没有任务");
         if (data.connection === "online" && connectionMode === "offline" && !checking) void checkConnection();
@@ -413,6 +473,102 @@ $("#openApp").addEventListener("click", async () => {
   }
 });
 
+async function openDesktopWorkbench(button) {
+  if (button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true");
+  try {
+    const res = await fetch("http://127.0.0.1:18765/v1/show", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page: "workbench" }),
+    });
+    if (!res.ok || !(await res.json()).shown) throw new Error("未能打开桌面端");
+  } catch {
+    void checkConnection();
+  } finally {
+    button.removeAttribute("aria-disabled");
+  }
+}
+
+$("#openDesktopQuick").addEventListener("click", ({ currentTarget }) => {
+  void openDesktopWorkbench(currentTarget);
+});
+
+$("#jobsOverflow").addEventListener("click", ({ currentTarget }) => {
+  if (currentTarget.dataset.clickable !== "true") return;
+  void openDesktopWorkbench(currentTarget);
+});
+
+$("#reloadExtension").addEventListener("click", async () => {
+  const button = $("#reloadExtension");
+  const textEl = $("#versionNoteText");
+  if (button.getAttribute("aria-disabled") === "true" || !pendingReloadMeta) return;
+  button.setAttribute("aria-disabled", "true");
+  button.textContent = "重载中…";
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "shengjian-reload-extension",
+      latest: pendingReloadMeta.latest,
+      revision: pendingReloadMeta.revision,
+    });
+    if (!response?.ok) {
+      textEl.textContent = response?.message || "当前有进行中的任务，完成后将自动重载。";
+      button.textContent = "立即重载";
+      button.removeAttribute("aria-disabled");
+      return;
+    }
+    textEl.textContent = "正在重载扩展…";
+  } catch {
+    textEl.textContent = "未能触发重载，请关闭弹窗等待空闲重载，或从 FoilPage 重新加载固定扩展目录。";
+    button.textContent = "立即重载";
+    button.removeAttribute("aria-disabled");
+  }
+});
+
+let launchReconnectTimer = null;
+let launchReconnectAttempts = 0;
+
+function stopLaunchReconnect() {
+  if (launchReconnectTimer != null) {
+    clearTimeout(launchReconnectTimer);
+    launchReconnectTimer = null;
+  }
+  launchReconnectAttempts = 0;
+}
+
+function startLaunchReconnect() {
+  stopLaunchReconnect();
+  const schedule = () => {
+    if (connectionMode !== "offline" || launchReconnectAttempts >= 20) {
+      stopLaunchReconnect();
+      return;
+    }
+    launchReconnectAttempts += 1;
+    launchReconnectTimer = setTimeout(async () => {
+      launchReconnectTimer = null;
+      if (connectionMode !== "offline") {
+        stopLaunchReconnect();
+        return;
+      }
+      const ok = await checkConnection();
+      if (!ok && connectionMode === "offline") schedule();
+      else stopLaunchReconnect();
+    }, 1000);
+  };
+  schedule();
+}
+
+$("#launchApp").addEventListener("click", () => {
+  if (connectionMode === "offline") {
+    $("#message").textContent = "正在唤醒 FoilPage，服务就绪后将自动连通…";
+  }
+  try {
+    const sent = chrome.runtime.sendMessage({ type: "shengjian-launch-attempt", source: "popup" });
+    sent?.catch?.(() => {});
+  } catch { /* ignore */ }
+  startLaunchReconnect();
+});
+
 $("#refreshJobs").addEventListener("click", async ({ currentTarget }) => {
   if (currentTarget.getAttribute("aria-disabled") === "true") return;
   currentTarget.setAttribute("aria-disabled", "true");
@@ -420,4 +576,10 @@ $("#refreshJobs").addEventListener("click", async ({ currentTarget }) => {
   currentTarget.removeAttribute("aria-disabled");
 });
 checkConnection().finally(() => { $("#connect").disabled = false; });
-setInterval(loadJobs, 2500);
+setInterval(() => {
+  if (connectionMode === "offline" && !checking) {
+    void checkConnection();
+    return;
+  }
+  void loadJobs();
+}, 2500);

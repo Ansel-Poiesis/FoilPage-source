@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.8";
+window.APP_VERSION = "0.1.9";
 window.BASE_FONT_SIZE = 15;
 
 window.AppState = {
@@ -187,10 +187,15 @@ function openModal(title, bodyHtml, footHtml) {
   return mask;
 }
 function closeModal() {
-  document.getElementById("modalRoot").querySelectorAll("video").forEach(video => {
+  const root = document.getElementById("modalRoot");
+  const onClose = root.firstElementChild?._onClose;
+  root.querySelectorAll("video").forEach(video => {
     video.pause(); video.removeAttribute("src"); video.load();
   });
-  document.getElementById("modalRoot").innerHTML = "";
+  root.innerHTML = "";
+  if (typeof onClose === "function") {
+    try { onClose(); } catch (_) {}
+  }
   const app = document.querySelector(".app");
   if (app) app.inert = false;
   if (modalReturnFocus && modalReturnFocus.isConnected) modalReturnFocus.focus({ preventScroll:true });

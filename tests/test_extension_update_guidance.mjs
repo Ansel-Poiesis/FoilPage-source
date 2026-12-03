@@ -69,19 +69,24 @@ async function openDesktop(replies = [{value:paired}], options = {}, size = {wid
   return page;
 }
 
-async function openPopup(options = {}, theme = 'light') {
-  const page = await browser.newPage({viewport:{width:360,height:600}, colorScheme:theme, reducedMotion:'reduce'});
+async function openPopup(options = {}, theme = 'light', width = 360) {
+  const page = await browser.newPage({viewport:{width,height:600}, colorScheme:theme, reducedMotion:'reduce'});
   page.setDefaultTimeout(5000); page.errors = [];
   page.on('pageerror', error => page.errors.push(error.message));
   await page.addInitScript(options => {
     window.__extensionActions = [];
     globalThis.chrome = {
       runtime:{getManifest:() => ({version:options.mine || '0.17.0'}), sendMessage:async message => {
-        __extensionActions.push(['message', message.type]); return {ok:true,tasks:[]};
+        __extensionActions.push(['message', message.type, message]);
+        if (message.type === 'shengjian-reload-extension') {
+          return options.reloadReply || {ok:true, reloading:true};
+        }
+        return {ok:true,tasks:[]};
       }, reload:() => __extensionActions.push(['reload'])},
       storage:{local:{get:async key => {
         if (key === 'localApiToken') return {localApiToken:'fixture-only'};
         if (options.storageThrows) throw new Error('fixture storage unavailable');
+        if (key === 'shengjianExtensionRevision') return {shengjianExtensionRevision:options.storedRevision};
         return {shengjianSelfReloadTarget:options.attempt};
       }, set:async value => __extensionActions.push(['write',value])}},
       tabs:{query:async () => [{id:1,url:'https://www.youtube.com/watch?v=fixture123',title:'读取视频 - YouTube'}]},
@@ -97,7 +102,15 @@ async function openPopup(options = {}, theme = 'light') {
       return route.fulfill({json:{jobs:[]},headers:{'access-control-allow-origin':'*'}});
     }
     if (pathname !== '/health') throw new Error('Unexpected local API request: ' + pathname);
-    return route.fulfill({contentType:'application/json', headers:{'access-control-allow-origin':'*'}, body:JSON.stringify({ok:true,service:'VideoToArticle',api_version:'1',extension_latest:options.latest ?? '0.17.0'})});
+    return route.fulfill({
+      contentType:'application/json',
+      headers:{'access-control-allow-origin':'*'},
+      body:JSON.stringify({
+        ok:true, service:'VideoToArticle', api_version:'1',
+        extension_latest:options.latest ?? '0.17.0',
+        ...(options.healthRevision ? {extension_revision:options.healthRevision} : {}),
+      }),
+    });
   });
   await page.goto(popupUrl);
   await page.waitForFunction(() => document.getElementById('connectionText').textContent === '已连接');
@@ -251,10 +264,45 @@ test('popup update advice fits the 360 pixel popup in both schemes and keeps act
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       assert.equal(await page.locator('#pageDownload').isVisible(), true);
       assert.equal(await page.locator('#pageTranscribe').isVisible(), true);
+      assert.equal(await page.locator('#reloadExtension').isHidden(), true, 'already-attempted stale copy hides reload button');
       const bottom = await page.locator('#jobsPanel').evaluate(node => node.getBoundingClientRect().bottom);
       assert.ok(bottom <= 600, 'version guidance leaves current-page and task sections in the initial popup viewport');
       await page.screenshot({path:path.join(shots, `popup-${theme}-old-copy.png`)});
       assert.deepEqual(page.errors, []);
     } finally {await page.close();}
   }
+});
+
+test('popup offers one-click reload when update is pending and respects busy refusal', async () => {
+  for (const [theme, width] of [['light', 448], ['dark', 448], ['light', 360]]) {
+    const page = await openPopup({latest:'0.17.1', healthRevision:'rev2222222222222'}, theme, width);
+    try {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      const reloadBtn = page.locator('#reloadExtension');
+      assert.equal(await reloadBtn.isVisible(), true);
+      const bottom = await page.locator('#jobsPanel').evaluate(node => node.getBoundingClientRect().bottom);
+      assert.ok(bottom <= 600, `reload banner must keep jobsPanel inside 600px at ${width}px`);
+      await page.screenshot({path:path.join(shots, `popup-${theme}-${width}-reload-ready.png`)});
+      await reloadBtn.click();
+      await page.waitForFunction(() => document.getElementById('versionNoteText').textContent.includes('正在重载扩展'));
+      const sent = await page.evaluate(() => __extensionActions.find((entry) => entry[1] === 'shengjian-reload-extension'));
+      assert.deepEqual(sent?.[2], {type:'shengjian-reload-extension', latest:'0.17.1', revision:'rev2222222222222'});
+      assert.deepEqual(page.errors, []);
+    } finally {await page.close();}
+  }
+
+  // 同版本号修订变化且有活跃任务时，显示修订更新条并在点击后展示安全提示。
+  const busy = await openPopup({
+    mine:'0.17.0', latest:'0.17.0',
+    storedRevision:'rev1111111111111', healthRevision:'rev2222222222222',
+    reloadReply:{ok:false, busy:true, message:'当前有进行中的任务，完成后将自动重载更新。'},
+  }, 'dark', 448);
+  try {
+    assert.equal(await busy.locator('#versionNote').isVisible(), true);
+    assert.equal(await busy.locator('#reloadExtension').isVisible(), true);
+    await busy.locator('#reloadExtension').click();
+    await busy.waitForFunction(() => document.getElementById('versionNoteText').textContent.includes('进行中的任务'));
+    assert.equal(await busy.locator('#reloadExtension').getAttribute('aria-disabled'), null);
+    assert.deepEqual(busy.errors, []);
+  } finally {await busy.close();}
 });

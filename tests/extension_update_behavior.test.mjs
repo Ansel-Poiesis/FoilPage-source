@@ -35,6 +35,7 @@ async function harness(options = {}) {
   const healthCalls = []; const requests = []; const sockets = []; const reloads = [];
   const sent = [];
   const alarms = [];
+  const scriptingCalls = [];
   const timers = new Map();
   let nextTimer = 1;
   class FakeDate extends Date { static now() { return now; } }
@@ -75,12 +76,34 @@ async function harness(options = {}) {
     },
     tabs: {
       query(query, callback) {
-        const result = options.douyinTab && (!query || !query.url || JSON.stringify(query.url).includes('douyin'))
-          ? [{ id: 7, url: `https://www.douyin.com/video/${options.douyinTab}`, active: true }]
-          : [];
+        let result;
+        if (Array.isArray(options.openTabs)) {
+          const patterns = Array.isArray(query?.url) ? query.url : (query?.url ? [query.url] : []);
+          const matchesPattern = (url, pattern) => {
+            const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
+            return new RegExp(`^${escaped}$`).test(String(url || ''));
+          };
+          result = patterns.length
+            ? options.openTabs.filter((tab) => patterns.some((pattern) => matchesPattern(tab.url, pattern)))
+            : [...options.openTabs];
+        } else {
+          result = options.douyinTab && (!query || !query.url || JSON.stringify(query.url).includes('douyin'))
+            ? [{ id: 7, url: `https://www.douyin.com/video/${options.douyinTab}`, active: true }]
+            : [];
+        }
         callback?.(result); return Promise.resolve(result);
       },
       sendMessage(tabId, message, callback) { sent.push(message); callback?.({ ok: true }); return Promise.resolve({ ok: true }); },
+    },
+    scripting: {
+      async insertCSS(details) {
+        if (options.failTabIds?.includes(details.target?.tabId)) throw new Error('restricted tab');
+        scriptingCalls.push({ op: 'insertCSS', tabId: details.target?.tabId, files: [...details.files] });
+      },
+      async executeScript(details) {
+        if (options.failTabIds?.includes(details.target?.tabId)) throw new Error('restricted tab');
+        scriptingCalls.push({ op: 'executeScript', tabId: details.target?.tabId, files: [...details.files] });
+      },
     },
     cookies: { async getAll() { throw new Error('update checks must not read credentials'); } },
     downloads: {
@@ -125,16 +148,26 @@ async function harness(options = {}) {
   let source = await readFile(new URL('../browser-extension/background.js', import.meta.url), 'utf8');
   source = source.replace(/^import .*;\r?\n/gm, '');
   vm.runInNewContext(contractSource, context);
-  vm.runInNewContext(source + '\nglobalThis.fixture = { selfUpdateCheck, withExtensionOperation, localTaskWatchers, inFlightBrowserDownloads, desktopRequestsInFlight, fallbacksInFlight, scheduleRecaptureRetry };', context);
+  vm.runInNewContext(source + '\nglobalThis.fixture = { selfUpdateCheck, withExtensionOperation, localTaskWatchers, inFlightBrowserDownloads, desktopRequestsInFlight, fallbacksInFlight, scheduleRecaptureRetry, handleManualReloadExtension, reinjectSupportedVideoTabs };', context);
   await settle();
   return {
-    ...context.fixture, saved, requests, healthCalls, reloads, alarms, timers, sent,
+    ...context.fixture, saved, requests, healthCalls, reloads, alarms, timers, sent, scriptingCalls,
     advance(ms) { now += ms; },
     setLatest(value) { latest = value; },
     setHealthRevision(value) { healthRevision = value; },
     setPopup(value) { popupOpen = value; },
     setHealthHandler(value) { healthHandler = value; },
     setWriteHandler(value) { writeHandler = value; },
+    async wsOpen() {
+      assert.equal(sockets.length, 1);
+      sockets[0].onopen?.();
+      await settle();
+    },
+    async wsExtensionUpdate(payload = {}) {
+      assert.equal(sockets.length, 1);
+      sockets[0].onmessage({ data: JSON.stringify({ type: 'extension_update', ...payload }) });
+      await settle();
+    },
     async heartbeat() {
       assert.equal(sockets.length, 1, 'desktop socket stays alive in the same worker');
       sockets[0].onmessage({ data: JSON.stringify({ type: 'heartbeat' }) });
@@ -142,6 +175,16 @@ async function harness(options = {}) {
     },
     async message(type = 'shengjian-update-check') {
       runtime.onMessage.emit({ type }, {}, () => {});
+      await settle();
+    },
+    async sendMessage(payload) {
+      let reply;
+      runtime.onMessage.emit(payload, {}, (response) => { reply = response; });
+      await settle();
+      return reply;
+    },
+    async triggerInstalled(reason = 'update') {
+      runtime.onInstalled.emit({ reason });
       await settle();
     },
     async alarm() { chrome.alarms.onAlarm.emit({ name: 'shengjianFailureReports' }); await settle(); },
@@ -476,4 +519,87 @@ test('terminal douyin failure retries via a chrome.alarm, not a SW timer', async
   fixture.scheduleRecaptureRetry({ id: TASK_ID, url: `https://www.douyin.com/video/${RECAPTURE_VIDEO}`,
     error: { code: 'douyin_verification_required' }, options: {} });
   assert.equal(fixture.alarms.filter(entry => entry.name.startsWith('shengjianRecaptureRetry-')).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 路线 B：WS 重连/服务端推送即时绕开 30s 节流检查更新；弹窗一键「立即重载」
+// 安全护栏；onInstalled 自动向已打开的三站视频页免 F5 重注隔离世界脚本。
+// ---------------------------------------------------------------------------
+test('websocket onopen and extension_update push bypass the 30s interval throttle', async () => {
+  const fixture = await harness({ latest: RUNNING_VERSION });
+  assert.equal(fixture.healthCalls.length, 1);
+  fixture.setLatest(NEXT_VERSION);
+  // 距离冷启动仅 1 秒：普通 heartbeat 受 30s 节流，但 WS onopen 必须立即检查并重载。
+  fixture.advance(1_000);
+  await fixture.wsOpen();
+  assert.equal(fixture.healthCalls.length, 2);
+  assert.equal(fixture.reloads.length, 1);
+
+  const pushFixture = await harness({ latest: RUNNING_VERSION, healthRevision: REVISION_A, saved: { shengjianExtensionRevision: REVISION_A } });
+  assert.equal(pushFixture.reloads.length, 0);
+  pushFixture.setHealthRevision(REVISION_B);
+  pushFixture.advance(2_000);
+  await pushFixture.wsExtensionUpdate({ extension_latest: RUNNING_VERSION, extension_revision: REVISION_B });
+  assert.equal(pushFixture.healthCalls.length, 2);
+  assert.equal(pushFixture.reloads.length, 1);
+  assert.equal(pushFixture.saved.shengjianExtensionRevision, REVISION_B);
+});
+
+test('manual reload message reloads when idle even with popup open, and refuses while busy', async () => {
+  const fixture = await harness({ latest: NEXT_VERSION, popupOpen: true });
+  assert.equal(fixture.reloads.length, 0, 'open popup defers automatic reload');
+
+  // 有活跃任务时即使手动点击也不得打断。
+  fixture.localTaskWatchers.set(TASK_ID, { status: 'downloading' });
+  const busyReply = await fixture.sendMessage({
+    type: 'shengjian-reload-extension', latest: NEXT_VERSION, revision: REVISION_A,
+  });
+  assert.equal(busyReply.ok, false);
+  assert.equal(busyReply.busy, true);
+  assert.equal(fixture.reloads.length, 0);
+
+  // 空闲后点击「立即重载」：记录版本/修订，先回复再通过 80ms 定时器重载。
+  fixture.localTaskWatchers.clear();
+  const okReply = await fixture.sendMessage({
+    type: 'shengjian-reload-extension', latest: NEXT_VERSION, revision: REVISION_A,
+  });
+  assert.deepEqual({ ...okReply }, { ok: true, reloading: true });
+  assert.deepEqual({ ...fixture.saved.shengjianSelfReloadTarget }, { from: RUNNING_VERSION, to: NEXT_VERSION });
+  assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_A);
+  const reloadTimer = [...fixture.timers.values()].find((t) => t.delay === 80);
+  assert.ok(reloadTimer, 'reload must be scheduled right after sendResponse');
+  reloadTimer.callback();
+  assert.equal(fixture.reloads.length, 1);
+});
+
+test('onInstalled update re-injects isolated scripts into open video tabs only and never MAIN world', async () => {
+  const fixture = await harness({
+    openTabs: [
+      { id: 11, url: 'https://www.bilibili.com/video/BV1xx411c7mD', discarded: false },
+      { id: 12, url: 'https://www.youtube.com/watch?v=abc123def45', discarded: false },
+      { id: 13, url: 'https://www.douyin.com/video/1234567890123456', discarded: false },
+      { id: 14, url: 'https://www.bilibili.com/video/BV1discarded01', discarded: true },
+      { id: 15, url: 'https://example.com/unrelated', discarded: false },
+    ],
+  });
+  await fixture.triggerInstalled('chrome_update');
+  assert.equal(fixture.scriptingCalls.length, 0, 'chrome_update must not re-inject');
+
+  await fixture.triggerInstalled('update');
+  const injectedTabs = [...new Set(fixture.scriptingCalls.map((c) => c.tabId))];
+  assert.deepEqual(injectedTabs, [11, 12, 13], 'only non-discarded Bilibili/YouTube/Douyin tabs are re-injected');
+  const allFiles = fixture.scriptingCalls.flatMap((c) => c.files);
+  assert.equal(allFiles.includes('content-main.js'), false, 'MAIN-world hook must never be re-injected');
+  assert.deepEqual(
+    fixture.scriptingCalls.filter((c) => c.tabId === 11 && c.op === 'executeScript')[0].files,
+    ['ui-contract.js', 'content-bili.js'],
+  );
+  assert.deepEqual(
+    fixture.scriptingCalls.filter((c) => c.tabId === 12 && c.op === 'executeScript')[0].files,
+    ['ui-contract.js', 'content-youtube.js'],
+  );
+  assert.deepEqual(
+    fixture.scriptingCalls.filter((c) => c.tabId === 13 && c.op === 'executeScript')[0].files,
+    ['douyin-hosts.js', 'content.js'],
+  );
 });

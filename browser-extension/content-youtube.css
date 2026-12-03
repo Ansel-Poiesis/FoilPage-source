@@ -17,6 +17,21 @@
   font-family: "Roboto", "Segoe UI", Arial, sans-serif !important;
 }
 
+.shengjian-yt-host.fallback-floating {
+  position: fixed !important;
+  top: 72px !important;
+  right: 18px !important;
+  width: auto !important;
+  margin: 0 !important;
+  z-index: 2147483000 !important;
+  pointer-events: none !important;
+}
+
+.shengjian-yt-host.fallback-floating .shengjian-yt-button,
+.shengjian-yt-host.fallback-floating .shengjian-yt-pill {
+  pointer-events: auto !important;
+}
+
 .shengjian-yt-button {
   display: inline-flex !important;
   align-items: center !important;
