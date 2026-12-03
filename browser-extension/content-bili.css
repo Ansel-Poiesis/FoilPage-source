@@ -90,7 +90,8 @@
 
 .shengjian-bili-host.in-controls {
   position: absolute !important; top: 50% !important; transform: translateY(-50%) !important;
-  width: 128px !important; min-height: 28px !important; padding: 0 !important;
+  width: auto !important; min-height: 28px !important; padding: 0 !important;
+  white-space: nowrap !important; flex-wrap: nowrap !important;
   background: transparent !important; box-shadow: none !important;
 }
 .shengjian-bili-host.in-controls .shengjian-bili-button {

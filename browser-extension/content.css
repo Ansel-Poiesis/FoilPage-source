@@ -2,6 +2,8 @@
 /* 抖音页按钮：贴合抖音原生播放器控件——透明底、白字、无投影打光，
    字体沿用站点自身字体栈，不再向页面注入自定义字体。 */
 xg-icon.shengjian-player-control {
+  position: relative !important;
+  flex: 0 0 auto !important;
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -9,8 +11,6 @@ xg-icon.shengjian-player-control {
   min-width: 56px !important;
   height: 32px !important;
   margin: 0 2px !important;
-  opacity: 1 !important;
-  visibility: visible !important;
 }
 
 .shengjian-player-button {
@@ -56,21 +56,29 @@ xg-icon.shengjian-player-control {
   position: relative !important;
 }
 
+/* 播放器内兜底浮动位：固定在播放器右上角安全区，彻底避开底栏原生控制图标、
+   右侧点赞/评论/收藏竖列以及底部字幕，不再与任何原生图标重叠。 */
 xg-icon.shengjian-floating-control {
   position: absolute !important;
   z-index: 2147483000 !important;
-  right: 12px !important;
-  bottom: 12px !important;
+  top: 14px !important;
+  right: 14px !important;
+  bottom: auto !important;
   margin: 0 !important;
+  opacity: 1 !important;
+  visibility: visible !important;
 }
 
 xg-icon.shengjian-floating-control.shengjian-download {
-  right: 70px !important;
+  right: 74px !important;
 }
 
 /* 浮动兜底位没有原生控件行的深色背景，给一层轻底保证可读，仍不带投影。 */
-.shengjian-floating-control .shengjian-player-button {
-  background: rgb(0 0 0 / 38%) !important;
+.shengjian-floating-control .shengjian-player-button,
+.shengjian-page-floating .shengjian-player-button {
+  background: rgb(18 24 20 / 64%) !important;
+  border: 1px solid rgb(255 255 255 / 16%) !important;
+  backdrop-filter: blur(6px) !important;
 }
 
 /* 点击反馈已统一走 content.js 的 Shadow DOM 信息窗（毛玻璃卡，对齐桌面端）；
@@ -86,16 +94,18 @@ xg-icon.shengjian-floating-control.shengjian-download {
   .shengjian-player-button.is-busy .shengjian-player-glyph { animation: none !important; }
 }
 
-/* 页面级固定兜底位（先生 2026-11-19「信息流部分视频无按钮」）：播放器
-   容器被折叠/遮挡时按钮退到视口右下角，任何形态的视频页都有入口。 */
+/* 页面级固定兜底位：置于顶部导航栏下方右侧安全区，既远离底部控制栏也避开右侧互动栏。 */
 xg-icon.shengjian-page-floating {
   position: fixed !important;
   z-index: 2147483600 !important;
-  right: 16px !important;
-  bottom: 16px !important;
+  top: 72px !important;
+  right: 18px !important;
+  bottom: auto !important;
   margin: 0 !important;
+  opacity: 1 !important;
+  visibility: visible !important;
 }
 
 xg-icon.shengjian-page-floating.shengjian-download {
-  right: 74px !important;
+  right: 78px !important;
 }

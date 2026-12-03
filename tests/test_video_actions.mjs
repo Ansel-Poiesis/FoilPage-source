@@ -274,3 +274,134 @@ test('video batch mode toggles checkboxes, selects items, and runs batch transcr
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+
+test('batch management expands inline on the same toolbar row without shifting the video grid',async()=>{
+  for(const viewport of [{width:1280,height:800},{width:960,height:640}]){
+    const page=await open({},viewport);try{
+      const before=await page.evaluate(()=>({
+        gridTop:Math.round(document.getElementById('videoGrid').getBoundingClientRect().top),
+        toolsHeight:Math.round(document.querySelector('.video-browse-tools').getBoundingClientRect().height),
+      }));
+      await page.locator('#videoBatchToggle').click();
+      await page.locator('#videoBatchBar').waitFor({state:'visible'});
+      const after=await page.evaluate(()=>{
+        const tools=document.querySelector('.video-browse-tools');
+        const toggle=document.getElementById('videoBatchToggle').getBoundingClientRect();
+        const bar=document.getElementById('videoBatchBar').getBoundingClientRect();
+        const grid=document.getElementById('videoGrid').getBoundingClientRect();
+        return {
+          gridTop:Math.round(grid.top),
+          toolsHeight:Math.round(tools.getBoundingClientRect().height),
+          toggleTop:Math.round(toggle.top),
+          barTop:Math.round(bar.top),
+          barLeft:Math.round(bar.left),
+          toggleRight:Math.round(toggle.right),
+          overflowX:document.documentElement.scrollWidth>window.innerWidth,
+        };
+      });
+      assert.ok(Math.abs(after.gridTop-before.gridTop)<=1,`grid must not shift down at ${viewport.width}x${viewport.height}: ${before.gridTop} -> ${after.gridTop}`);
+      assert.ok(Math.abs(after.toolsHeight-before.toolsHeight)<=1,`toolbar height must stay single-row at ${viewport.width}x${viewport.height}: ${before.toolsHeight} -> ${after.toolsHeight}`);
+      assert.ok(Math.abs(after.barTop-after.toggleTop)<=6,`batch bar must align on the same row as toggle (${after.toggleTop} vs ${after.barTop})`);
+      assert.ok(after.barLeft>=after.toggleRight-1,'batch bar expands inline to the right of toggle');
+      assert.equal(after.overflowX,false,'no horizontal overflow when inline batch bar is expanded');
+      assert.deepEqual(page.errors,[]);
+    }finally{await page.close();}
+  }
+});
+
+test('borderless player adapts cleanly to vertical 9:16 and horizontal 16:9 videos without scrollbars and refits on resize',async()=>{
+  const vertMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAABDgAAAeAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAABDgHgABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UBEA8eXwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAennGK6ei7bjQAAAwAAC/gAoAALkAErACNgBOgA2AAjgAXwAXgARAARAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAABxQQ==','base64');
+  const horizMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+  for(const [label,buf,expectedRatio] of [['portrait',vertMp4,9/16],['landscape',horizMp4,16/9]]){
+    const page=await open({},{width:1280,height:800});try{
+      await page.route('http://127.0.0.1:18765/v1/media/**',route=>route.fulfill({status:200,contentType:'video/mp4',body:buf}));
+      await card(page).locator('.video-cover').click();
+      await page.waitForFunction(()=>{
+        const v=document.querySelector('.video-player');
+        return v&&v.readyState>=1&&v.videoWidth>0&&v.style.width!=='';
+      });
+      const readMetrics=()=>page.evaluate(()=>{
+        const modal=document.querySelector('.modal.is-video-player');
+        const body=modal.querySelector('.modal-body');
+        const foot=modal.querySelector('.modal-foot');
+        const video=modal.querySelector('.video-player');
+        const m=modal.getBoundingClientRect(), v=video.getBoundingClientRect();
+        return {
+          modalW:Math.round(m.width), modalH:Math.round(m.height),
+          modalRight:Math.round(m.right), modalBottom:Math.round(m.bottom),
+          videoW:Math.round(v.width), videoH:Math.round(v.height),
+          bodyScrollH:body.scrollHeight, bodyClientH:body.clientHeight,
+          footDisplay:getComputedStyle(foot).display,
+          vw:window.innerWidth, vh:window.innerHeight,
+        };
+      });
+      const m1=await readMetrics();
+      assert.equal(m1.footDisplay,'none',`${label}: empty modal-foot must be hidden`);
+      assert.ok(m1.bodyScrollH<=m1.bodyClientH+1,`${label}: zero vertical scrollbar (${m1.bodyScrollH} vs ${m1.bodyClientH})`);
+      assert.ok(m1.modalRight<=m1.vw && m1.modalBottom<=m1.vh,`${label}: fits fully within viewport`);
+      assert.ok(Math.abs(m1.videoW/m1.videoH-expectedRatio)<0.03,`${label}: preserves exact aspect ratio`);
+      assert.ok(m1.modalW<=m1.videoW+6,`${label}: borderless modal hugs video width (${m1.modalW} vs ${m1.videoW})`);
+      if(label==='portrait') assert.ok(m1.modalW<520,'portrait modal shrinks horizontally instead of locking at 960px');
+
+      await page.setViewportSize({width:900,height:560});
+      await page.waitForFunction(()=>document.querySelector('.modal.is-video-player').getBoundingClientRect().height<=560);
+      const m2=await readMetrics();
+      assert.ok(m2.bodyScrollH<=m2.bodyClientH+1,`${label}: zero scroll after resize`);
+      assert.ok(m2.modalRight<=900 && m2.modalBottom<=560,`${label}: refits cleanly inside resized viewport`);
+      assert.deepEqual(page.errors,[]);
+    }finally{await page.close();}
+  }
+});
+
+test('player proactively uses compat_url when needs_compat is true and falls back on playback error or external player',async()=>{
+  const horizMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+  // 1) Proactive compat routing when backend flags HEVC (needs_compat: true).
+  const p1=await open({
+    previewMeta:{needs_compat:true,compat_url:'http://127.0.0.1:18765/v1/media/fixture/video.mp4?compat=1',width:1920,height:1080},
+  });
+  try{
+    const hits=[];
+    await p1.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:horizMp4});
+    });
+    await card(p1).locator('.video-cover').click();
+    await p1.waitForFunction(()=>document.querySelector('.video-player')?.videoWidth===1920);
+    assert.ok(hits.some(u=>u.includes('compat=1')),'loads compat_url directly when needs_compat is true');
+    assert.equal(hits.some(u=>!u.includes('compat=1')),false,'skips incompatible direct stream');
+    assert.deepEqual(p1.errors,[]);
+  }finally{await p1.close();}
+
+  // 2) Reactive fallback from broken primary URL to compat_url.
+  const p2=await open({
+    previewMeta:{needs_compat:false,compat_url:'http://127.0.0.1:18765/v1/media/fixture/video.mp4?compat=1'},
+  });
+  try{
+    const hits=[];
+    await p2.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      const url=route.request().url();
+      hits.push(url);
+      if(url.includes('compat=1')) return route.fulfill({status:200,contentType:'video/mp4',body:horizMp4});
+      return route.fulfill({status:415,contentType:'text/plain',body:'unsupported'});
+    });
+    await card(p2).locator('.video-cover').click();
+    await p2.waitForFunction(()=>document.querySelector('.video-player')?.videoWidth===1920);
+    assert.ok(hits.some(u=>!u.includes('compat=1')) && hits.some(u=>u.includes('compat=1')),'switches automatically from failed primary to compat_url');
+    assert.deepEqual(p2.errors,[]);
+  }finally{await p2.close();}
+
+  // 3) When compat also fails, offers one-click system player fallback.
+  const p3=await open({
+    videoItems:[{id:'download:one',title:'损坏的视频',source:'抖音',source_path:'C:\\fixture\\downloads\\broken.mp4',downloaded_at:'2026-10-04',available:true,deletable:true}],
+    previewMeta:{needs_compat:true,compat_url:'http://127.0.0.1:18765/v1/media/fixture/video.mp4?compat=1'},
+  });
+  try{
+    await p3.route('http://127.0.0.1:18765/v1/media/**',route=>route.fulfill({status:404,body:'nope'}));
+    await card(p3).locator('.video-cover').click();
+    const extBtn=p3.locator('.video-external-btn');
+    await extBtn.waitFor({state:'visible'});
+    await extBtn.click();
+    await p3.waitForFunction(()=>__fixtureCalls.includes('play_media'));
+    assert.deepEqual(p3.errors,[]);
+  }finally{await p3.close();}
+});

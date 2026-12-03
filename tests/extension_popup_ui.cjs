@@ -70,6 +70,7 @@ async function openPopup(browser, options = {}) {
     };
   }, {options,token:fixtureToken,video,defaultJobs:[firstJob,secondJob,doneJob]});
   const approved = {value:options.connection !== 'unpaired'};
+  const showCalls = [];
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin === popupOrigin) {
@@ -91,7 +92,8 @@ async function openPopup(browser, options = {}) {
     };
     const json = (body,status=200) => route.fulfill({json:body,status,headers});
     if (url.pathname === '/health') return json({
-      service:'VideoToArticle',api_version:'1',configured:approved.value,extension_latest:'0.1.5',
+      service:'VideoToArticle',api_version:'1',configured:approved.value,
+      extension_latest:options.latest || '0.1.5',
     });
     if (url.pathname === '/v1/downloads') {
       if (method === 'OPTIONS') return route.fulfill({status:204,headers});
@@ -103,13 +105,16 @@ async function openPopup(browser, options = {}) {
       if (!approved.value) return json({error:{code:'pairing_closed',message:'请先允许连接'}},403);
       return json({token:fixtureToken});
     }
-    if (url.pathname === '/v1/show') return json({shown:true});
+    if (url.pathname === '/v1/show') {
+      try { showCalls.push(JSON.parse(route.request().postData() || '{}')); } catch { showCalls.push({}); }
+      return json({shown:true});
+    }
     return route.abort();
   });
   await page.goto(`${popupOrigin}/popup.html`);
   await page.locator('#jobsPanel').waitFor();
   await page.locator('#connectionText').getByText(/已连接|未连接/, {exact:true}).waitFor();
-  return {page,pageErrors,approved};
+  return {page,pageErrors,approved,showCalls};
 }
 
 async function capture(page, name) {
@@ -121,12 +126,13 @@ async function capture(page, name) {
   return width;
 }
 
-async function captureOnline(browser, theme) {
-  const {page,pageErrors} = await openPopup(browser, {theme});
+async function captureOnline(browser, theme, width = 360, label = '') {
+  const {page,pageErrors,showCalls} = await openPopup(browser, {theme, width});
   try {
     await page.locator('#pageDesc').getByText(longTitle,{exact:true}).waitFor();
     assert.equal(await page.locator('#connectionText').textContent(),'已连接');
     assert.equal(await page.locator('#connectionPanel').isHidden(),true);
+    assert.equal(await page.locator('#openDesktopQuick').isVisible(),true);
     assert.equal(await page.locator('#pagePlatform').textContent(),'YouTube');
     await page.getByRole('button',{name:'仅下载',exact:true}).waitFor();
     await page.getByRole('button',{name:'下载并转写',exact:true}).waitFor();
@@ -136,8 +142,11 @@ async function captureOnline(browser, theme) {
     assert.match(await page.locator('#jobs').textContent(),/正在下载 42%/);
     assert.match(await page.locator('#jobs').textContent(),/正在转写 68%/);
     assert.match(await page.locator('#jobs').textContent(),/转写成功/);
-    const bounds = await capture(page,`online-${theme}`);
-    if (theme === 'light') {
+    const bounds = await capture(page, label || `online-${theme}`);
+    if (theme === 'light' && width === 360) {
+      await page.locator('#openDesktopQuick').click();
+      await page.waitForTimeout(50);
+      assert.deepEqual(showCalls, [{page:'workbench'}]);
       await page.getByRole('button',{name:'下载并转写',exact:true}).click();
       await page.locator('#pageState').getByText(/已提交/).waitFor();
       const submitted = await page.evaluate(() => fixture.submissions.map(item => [item.url,item.transcribe]));
@@ -149,23 +158,44 @@ async function captureOnline(browser, theme) {
 }
 
 async function exerciseJobs(browser) {
-  const {page,pageErrors} = await openPopup(browser);
+  const {page,pageErrors,showCalls} = await openPopup(browser, {width:448, theme:'dark'});
   try {
     const firstRow = page.locator('.job-row').filter({hasText:longTitle});
     const cancel = firstRow.getByRole('button',{name:/取消任务/});
     await page.evaluate(() => {
       const url = 'https://www.douyin.com/video/1234567890123456';
       Object.assign(fixture.tasks[0], {url,status:'awaiting_browser',error:{diagnostic:{fallback_pending:'browser'}}});
-      fixture.tasks.push({id:'last-attempt',url,title:'旧尝试',status:'failed'});
-      fixture.tasks.push({id:'different-video',url:url+'0',title:'另一条视频',status:'failed'});
+      fixture.tasks.splice(2, 1,
+        {id:'last-attempt',url,title:'旧尝试',status:'failed'},
+        {id:'different-video',url:url+'0',title:'另一条视频',status:'failed'},
+      );
     });
     await firstRow.getByText('正在重试下载',{exact:true}).waitFor();
     assert.equal(await page.locator('[data-job-id="last-attempt"]').count(),0);
     assert.equal(await page.locator('[data-job-id="different-video"]').count(),1);
+
+    // 最近任务陈列上限校验：超过 3 条时严格只展示 3 条，并给出跳转桌面端查看全部的入口。
+    await page.evaluate(() => {
+      fixture.tasks.push(
+        {id:'extra-1',title:'已归档视频四',status:'done',job_id:'done-4'},
+        {id:'extra-2',title:'已归档视频五',status:'done',job_id:'done-5'},
+        {id:'extra-3',title:'已归档视频六',status:'done',job_id:'done-6'},
+      );
+    });
+    await page.locator('#jobsOverflow:visible').waitFor();
+    assert.equal(await page.locator('.job-row').count(), 3, 'popup recent jobs must be capped at 3 rows');
+    assert.equal(await page.locator('#jobsCount').textContent(), '3 / 6 项');
+    assert.match(await page.locator('#jobsOverflow').textContent(), /还有 3 项.*查看全部/);
+    await capture(page, 'jobs-capped-448-dark');
+    await page.locator('#jobsOverflow').click();
+    await page.waitForTimeout(50);
+    assert.deepEqual(showCalls, [{page:'workbench'}]);
+
     await page.evaluate(() => {
       Object.assign(fixture.tasks[0],{status:'downloading',error:null});
-      fixture.tasks.splice(3);
+      fixture.tasks.splice(2);
     });
+    await page.locator('#jobsOverflow').waitFor({state:'hidden'});
     await cancel.focus();
     await page.evaluate(() => { fixture.tasks[0].progress = .63; });
     await firstRow.getByText('正在下载 63%',{exact:true}).waitFor();
@@ -208,6 +238,7 @@ async function exerciseRecovery(browser) {
   try {
     const {page,approved,pageErrors} = unpaired;
     assert.equal(await page.locator('#pagePanel').isHidden(),true);
+    assert.equal(await page.locator('#openDesktopQuick').isHidden(),true);
     await page.getByRole('button',{name:'打开桌面连接页'}).waitFor();
     await capture(page,'unpaired-light');
     await page.getByRole('button',{name:'打开桌面连接页'}).click();
@@ -219,6 +250,79 @@ async function exerciseRecovery(browser) {
     assert.equal(await page.locator('#connectionPanel').isHidden(),true);
     assert.deepEqual(pageErrors,[]);
   } finally { await unpaired.page.close(); }
+  const offlineEmpty = await openPopup(browser, {
+    connection:'offline',theme:'dark',width:448,jobs:[],
+  });
+  try {
+    assert.equal(await offlineEmpty.page.locator('#openDesktopQuick').isHidden(),true);
+    await capture(offlineEmpty.page,'offline-empty-448-dark');
+    assert.deepEqual(offlineEmpty.pageErrors,[]);
+  } finally { await offlineEmpty.page.close(); }
+
+  // 唤醒自动连通回归：离线态点「打开 FoilPage」后，桌面恢复上线时弹窗必须
+  // 自动切到「已连接」，无需再手动点「检查连接」。
+  const wakeOffline = {value:true};
+  const wakePage = await browser.newPage({viewport:{width:448,height:600}, colorScheme:'dark', reducedMotion:'reduce'});
+  wakePage.setDefaultTimeout(6000);
+  const wakeErrors = [];
+  wakePage.on('pageerror', error => wakeErrors.push(error.message));
+  try {
+    await wakePage.addInitScript(({token, video}) => {
+      window.__wakeMessages = [];
+      window.__wakeDesktopOnline = false;
+      globalThis.chrome = {
+        storage:{local:{get:async () => ({localApiToken:token}), set:async () => {}}},
+        tabs:{query:async () => [video]},
+        runtime:{
+          getManifest:() => ({version:'0.1.8'}),
+          async sendMessage(message, callback) {
+            window.__wakeMessages.push(message.type);
+            const reply = message.type === 'shengjian-authorized-status'
+              ? {ok:true, tasks:[], connection:window.__wakeDesktopOnline ? 'online' : 'offline'}
+              : {ok:true};
+            callback?.(reply);
+            return reply;
+          },
+        },
+      };
+      document.addEventListener('click', (event) => {
+        if (event.target.closest('a[href="foilpage://launch"]')) event.preventDefault();
+      }, true);
+    }, {token:fixtureToken, video});
+    await wakePage.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin === popupOrigin) {
+        const name = url.pathname.slice(1);
+        const contentType = name.endsWith('.css') ? 'text/css'
+          : name.endsWith('.js') ? 'text/javascript; charset=utf-8'
+            : name.endsWith('.png') ? 'image/png' : 'text/html; charset=utf-8';
+        return route.fulfill({status:200,body:await fs.readFile(path.join(source,name)),contentType});
+      }
+      if (url.origin !== desktopOrigin || wakeOffline.value) return route.abort('connectionrefused');
+      const headers = {
+        'access-control-allow-origin':popupOrigin,
+        'access-control-allow-methods':'GET, POST, OPTIONS',
+        'access-control-allow-headers':'Authorization, Content-Type',
+      };
+      if (route.request().method() === 'OPTIONS') return route.fulfill({status:204,headers});
+      if (url.pathname === '/health') return route.fulfill({json:{service:'VideoToArticle',api_version:'1',configured:true,extension_latest:'0.1.8'},headers});
+      if (url.pathname === '/v1/downloads') return route.fulfill({json:{jobs:[]},headers});
+      return route.abort();
+    });
+    await wakePage.goto(`${popupOrigin}/popup.html`);
+    await wakePage.locator('#connectionText').getByText('未连接', {exact:true}).waitFor();
+    await wakePage.locator('#launchApp').click();
+    await wakePage.locator('#message').getByText(/正在唤醒/).waitFor();
+    wakeOffline.value = false;
+    await wakePage.evaluate(() => { window.__wakeDesktopOnline = true; });
+    await wakePage.locator('#connectionText').getByText('已连接', {exact:true}).waitFor({timeout:4000});
+    assert.equal(await wakePage.locator('#connectionPanel').isHidden(), true);
+    const msgs = await wakePage.evaluate(() => window.__wakeMessages);
+    assert.ok(msgs.includes('shengjian-launch-attempt'), 'clicking wake must notify background worker immediately');
+    assert.ok(msgs.includes('shengjian-desktop-online'), 'reconnected popup must wake background WS immediately');
+    assert.deepEqual(wakeErrors, []);
+  } finally { await wakePage.close(); }
+
   const offline = await openPopup(browser, {
     connection:'offline',theme:'dark',
     jobs:[
@@ -228,6 +332,7 @@ async function exerciseRecovery(browser) {
   });
   try {
     const {page,pageErrors} = offline;
+    assert.equal(await page.locator('#openDesktopQuick').isHidden(),true);
     assert.equal(await page.getByRole('link',{name:'打开 FoilPage'}).getAttribute('href'),'foilpage://launch');
     await page.locator('#pageDownload').click();
     await page.locator('#pageState').getByText(/已暂存/).waitFor();
@@ -257,11 +362,15 @@ async function main() {
   const browser = await chromium.launch({headless:true});
   try {
     const online = {};
-    for (const theme of ['light','dark']) online[theme] = await captureOnline(browser,theme);
+    const optimal = {};
+    for (const theme of ['light','dark']) {
+      online[theme] = await captureOnline(browser, theme, 360, `online-${theme}`);
+      optimal[theme] = await captureOnline(browser, theme, 448, `online-448-${theme}`);
+    }
     const jobs = await exerciseJobs(browser);
     await exerciseRecovery(browser);
     const unsupported = await captureUnsupported(browser);
-    const report = {fixtureOnly:true,online,jobs,unsupported,pairing:true,offline:true};
+    const report = {fixtureOnly:true,online,optimal,jobs,unsupported,pairing:true,offline:true};
     await fs.writeFile(path.join(output,'popup-results.json'),JSON.stringify(report,null,2));
     console.log(JSON.stringify(report));
   } finally { await browser.close(); }

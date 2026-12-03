@@ -1019,3 +1019,56 @@ def test_covers_cloud_flag_gates_cover_url_submission(tmp_path):
     finally:
         server.stop()
         controller.close()
+
+
+def test_extension_events_pushes_update_when_bundled_revision_changes(tmp_path) -> None:
+    controller = logged_in_controller(SettingsStore(base_dir=tmp_path / "data"))
+    server = LocalApiServer(controller, StubCoordinator(), port=0)
+    server._extension_heartbeat_seconds = 0.05
+    server.start()
+    token = controller.settings["local_api_token"]
+    registered = threading.Event()
+    register = server._register_extension_client
+
+    def track_registration(*args):
+        write_lock = register(*args)
+        registered.set()
+        return write_lock
+
+    def read_ws_text_frame(reader) -> dict:
+        header = reader.read(2)
+        assert len(header) == 2 and header[0] == 0x81
+        length = header[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(reader.read(2), "big")
+        elif length == 127:
+            length = int.from_bytes(reader.read(8), "big")
+        return json.loads(reader.read(length).decode("utf-8"))
+
+    rev = ["rev1111111111111"]
+    ver = ["0.1.8"]
+    try:
+        assert server.origin_policy.authorize(ORIGIN)
+        with (mock.patch.object(server, "_register_extension_client", track_registration),
+              mock.patch("app.local_api._bundled_extension_latest", side_effect=lambda: ver[0]),
+              mock.patch("app.local_api._bundled_extension_revision", side_effect=lambda: rev[0]),
+              socket.create_connection(server.address, timeout=3) as client,
+              client.makefile("rb") as reader):
+            assert upgrade_extension_events(server, client, reader, ORIGIN, token)[0].startswith(b"HTTP/1.0 101")
+            assert registered.wait(2)
+            # 未变更时发送普通 heartbeat，不提前插队。
+            assert read_ws_text_frame(reader) == {"type": "heartbeat"}
+            # 磁盘扩展修订/版本变更后，下一次心跳窗口主动推送 extension_update。
+            ver[0] = "0.1.9"
+            rev[0] = "rev2222222222222"
+            frame = read_ws_text_frame(reader)
+            assert frame == {
+                "type": "extension_update",
+                "extension_latest": "0.1.9",
+                "extension_revision": "rev2222222222222",
+            }
+            # 推送一次后恢复静默 heartbeat。
+            assert read_ws_text_frame(reader) == {"type": "heartbeat"}
+    finally:
+        server.stop()
+        controller.close()

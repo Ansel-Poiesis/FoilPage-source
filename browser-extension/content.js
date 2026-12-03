@@ -5,8 +5,24 @@
 
   if (window.top !== window) return;
 
+  const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
+  let disposed = false;
+  const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
+  try { globalThis.__shengjianDouyinCleanup?.(); } catch { /* ignore */ }
+  try {
+    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
+        detail: { platform: "douyin", epoch: SCRIPT_EPOCH },
+      }));
+    }
+  } catch { /* ignore in minimal test sandboxes */ }
+  try {
+    document.querySelectorAll?.(".shengjian-player-control, .shengjian-feedback-host")?.forEach?.((el) => el.remove());
+  } catch { /* ignore */ }
+
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.8";
+  const EXTENSION_VERSION = "0.1.9";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -1403,24 +1419,123 @@
     });
   }
 
+  function findDouyinPlayerRoot(video, root) {
+    if (video?.parentElement) {
+      let cur = video.parentElement;
+      for (let depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 10; depth += 1) {
+        if (cur.querySelector?.(".xg-right-grid, .xgplayer-controls, xg-controls")) return cur;
+        cur = cur.parentElement;
+      }
+    }
+    return video?.closest?.(".xgplayer") || root || video?.parentElement || null;
+  }
+
+  function rectsOverlap(a, b, minOverlap = 4) {
+    if (!a || !b) return false;
+    const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    return xOverlap > minOverlap && yOverlap > minOverlap;
+  }
+
+  function elementHasVisibleContent(el) {
+    if (!el) return false;
+    try {
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      if (cs && cs.display === "none") return false;
+    } catch { /* ignore */ }
+    const rect = el.getBoundingClientRect?.();
+    if (!rect || rect.width <= 1 || rect.height <= 1) return false;
+    if (String(el.textContent || "").trim()) return true;
+    const children = Array.from(el.children || []);
+    return children.some((child) => {
+      const cr = child.getBoundingClientRect?.();
+      return cr && cr.width > 1 && cr.height > 1;
+    });
+  }
+
+  function controlBarHasCollision(container, download, transcribe, player) {
+    try {
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
+      // 控件栏处于自动隐藏态（visibility:hidden / opacity≈0）时不做遮挡判定，保留原位。
+      if (style && (style.visibility === "hidden" || Number(style.opacity || 1) <= 0.05)) return false;
+      const cRect = container.getBoundingClientRect?.();
+      if (!cRect || cRect.width <= 0 || cRect.height <= 0 || cRect.bottom <= 0 || cRect.top >= (window.innerHeight || 9999)) {
+        return false;
+      }
+      const dRect = download.getBoundingClientRect?.();
+      const tRect = transcribe.getBoundingClientRect?.();
+      if (!dRect || !tRect || dRect.width < 8 || tRect.width < 8) return false;
+      // 1) 与同栏兄弟原生图标发生重叠（如站点定位异常或负边距）
+      for (const sibling of Array.from(container.children || [])) {
+        if (sibling === download || sibling === transcribe) continue;
+        const sStyle = typeof getComputedStyle === "function" ? getComputedStyle(sibling) : null;
+        if (sStyle && (sStyle.display === "none" || sStyle.visibility === "hidden")) continue;
+        const sRect = sibling.getBoundingClientRect?.();
+        if (!sRect || sRect.width <= 1 || sRect.height <= 1) continue;
+        if (rectsOverlap(dRect, sRect) || rectsOverlap(tRect, sRect)) return true;
+      }
+      // 2) 向左挤占并遮挡 .xg-left-grid（播放/时间）或非空 .xg-center-grid（弹幕条）
+      const bar = container.closest?.(".xg-inner-controls, .xgplayer-controls, xg-controls") || container.parentElement;
+      if (bar?.querySelectorAll) {
+        const neighbors = bar.querySelectorAll(".xg-left-grid, .xg-center-grid");
+        for (const neighbor of neighbors) {
+          if (neighbor === container || neighbor.contains?.(container)) continue;
+          if (!elementHasVisibleContent(neighbor)) continue;
+          const nRect = neighbor.getBoundingClientRect?.();
+          if (rectsOverlap(dRect, nRect) || rectsOverlap(tRect, nRect)) return true;
+        }
+      }
+      // 3) 按钮溢出播放器左右边界
+      const pRect = player?.getBoundingClientRect?.();
+      if (pRect && pRect.width >= 160) {
+        if (dRect.left < pRect.left - 4 || tRect.left < pRect.left - 4
+            || dRect.right > pRect.right + 4 || tRect.right > pRect.right + 4) {
+          return true;
+        }
+      }
+    } catch { /* ignore in minimal test sandboxes */ }
+    return false;
+  }
+
   function playerControlTarget() {
     const active = activeVideo();
     const root = active.root;
     const video = root?.querySelector("video") || visibleVideo();
-    const player = video?.closest(".xgplayer")
-      || video?.closest("[class*='xgplayer']") || root;
-    const grids = Array.from(player?.querySelectorAll?.(".xg-right-grid") || document.querySelectorAll(".xg-right-grid"));
-    const grid = grids.find(item => !isContainerRejected(item, active.videoId) && isVisible(item));
-    if (grid) return { container: grid, anchor: grid.querySelector("xg-icon.xgplayer-autoplay-setting"), floating: false };
+    const player = findDouyinPlayerRoot(video, root);
+    const inPlayer = Array.from(player?.querySelectorAll?.(".xg-right-grid") || []);
+    const inRoot = !inPlayer.length && root && root !== player
+      ? Array.from(root.querySelectorAll?.(".xg-right-grid") || [])
+      : [];
+    const grids = inPlayer.length
+      ? inPlayer
+      : inRoot.length
+        ? inRoot
+        : (!player && !root ? Array.from(document.querySelectorAll?.(".xg-right-grid") || []) : []);
+    const videoOnScreen = Boolean(video && isVisible(video));
+    const isGridUsable = (item) => {
+      if (!item || isContainerRejected(item, active.videoId)) return false;
+      try {
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(item) : null;
+        if (style && style.display === "none") return false;
+      } catch { /* ignore */ }
+      if (isVisible(item)) return true;
+      // 抖音原生底栏在首次切到新视频或鼠标移出后会短暂淡出/收起；属于当前活跃
+      // 播放器的 .xg-right-grid 只要未 display:none 就优先挂载其内，避免误弹浮动遮挡画面。
+      if (item.querySelector?.(`.${CONTROL_CLASS}`)) return true;
+      if (videoOnScreen && (inPlayer.includes(item) || inRoot.includes(item))) return true;
+      return false;
+    };
+    const grid = grids.find(isGridUsable);
+    if (grid) return { container: grid, anchor: grid.querySelector("xg-icon.xgplayer-autoplay-setting"), floating: false, player };
     const host = player || video?.parentElement || root;
-    if (host && !isContainerRejected(host, active.videoId)) return { container: host, anchor: null, floating: true };
+    if (host && !isContainerRejected(host, active.videoId)) return { container: host, anchor: null, floating: true, player: host };
     // 先生 2026-10-19：视频页绝不能没有入口——结构识别失败（如长视频页
     // 无 feed-active-video 容器）时退到页面级浮动按钮，而不是把按钮移除。
     // 先生 2026-11-19：兜底扩大到信息流——只要已识别到目标视频（含滑动的
     // 个别结构异常卡片或可见播放中的 <video>），一律给页面级入口，绝不让按钮凭空消失。
     if (active.videoId || Boolean(video) || location.pathname.match(/\/(?:video|share\/video)\/\d{10,24}/)
         || (location.search || "").includes("modal_id=")) {
-      return { container: document.body, anchor: null, floating: true };
+      return { container: document.body, anchor: null, floating: true, player: null };
     }
     return null;
   }
@@ -1575,7 +1690,7 @@
       reportControlsHiddenOnce("no_player_target");
       return;
     }
-    const { container, anchor, floating } = target;
+    const { container, anchor, floating, player } = target;
     document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => {
       if (node.parentElement !== container) node.remove();
     });
@@ -1597,31 +1712,74 @@
     };
     if (floating) {
       placeControls(container, container === document.body);
-      verifyControlsVisible(container, download, transcribe);
+      verifyControlsVisible(container, download, transcribe, player);
       return;
     }
     container.dataset.shengjianGrid = "true";
+    download.classList.remove("shengjian-page-floating", "shengjian-floating-control");
+    transcribe.classList.remove("shengjian-page-floating", "shengjian-floating-control");
     if (anchor) {
       if (transcribe.previousElementSibling !== anchor) anchor.insertAdjacentElement("afterend", transcribe);
       if (download.previousElementSibling !== transcribe) transcribe.insertAdjacentElement("afterend", download);
     } else {
-      if (!container.contains(download)) container.prepend(download);
-      if (!container.contains(transcribe)) container.insertBefore(transcribe, download.nextSibling);
+      let isRowReverse = false;
+      try {
+        isRowReverse = typeof getComputedStyle === "function"
+          && getComputedStyle(container).flexDirection === "row-reverse";
+      } catch { /* ignore */ }
+      if (isRowReverse) {
+        // row-reverse 栏末尾即视觉最左端（面向空白区，不挤占右侧全屏/音量图标）。
+        if (transcribe.parentElement !== container) container.append(transcribe);
+        if (download.previousElementSibling !== transcribe) transcribe.insertAdjacentElement("afterend", download);
+      } else {
+        if (!container.contains(download)) container.prepend(download);
+        if (!container.contains(transcribe)) container.insertBefore(transcribe, download.nextSibling);
+      }
     }
-    verifyControlsVisible(container, download, transcribe);
+    verifyControlsVisible(container, download, transcribe, player);
   }
 
   // 先生 2026-11-19「信息流部分视频无按钮」：容器存在但被折叠/遮挡时按
-  // 钮既看不见也点不到，此前无任何诊断。放置后校验可见性，失败即把该容
-  // 器记入本页黑名单并退到页面级固定浮动位；非可视环境（测试沙箱等
-  // body 宽度为 0）跳过校验。
-  function verifyControlsVisible(container, download, transcribe) {
+  // 钮既看不见也点不到，此前无任何诊断。放置后校验可见性与防遮挡，失败即
+  // 把该容器记入短冷却并迁到右上角非遮挡浮动位；非可视环境跳过校验。
+  function verifyControlsVisible(container, download, transcribe, player = null) {
     if (container === document.body) return;
     let measurable = false;
     try {
       measurable = Boolean(document.body) && document.body.getBoundingClientRect().width > 0;
     } catch { /* noop */ }
     if (!measurable) return;
+    // 原生底栏 .xg-right-grid 在播放器自动隐藏控件或暂停时可能瞬时滚出/收起；
+    // 只要容器本身仍参与布局（非 display:none 且宽度 > 0）且未与原生控件发生重叠，
+    // 保留原位随底栏自然显隐；一旦发生真实遮挡/溢出则自动迁至播放器右上角安全位。
+    if (container.matches?.(".xg-right-grid")) {
+      try {
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
+        const cRect = container.getBoundingClientRect();
+        if ((!style || style.display !== "none") && cRect.width > 0) {
+          if (!controlBarHasCollision(container, download, transcribe, player)) return;
+          delete container.dataset?.shengjianGrid;
+          rejectContainer(container, activeVideo().videoId);
+          reportControlsHiddenOnce("controls_overlap");
+          const safeHost = player && player !== container && !isContainerRejected(player, activeVideo().videoId)
+            ? player
+            : document.body;
+          download.remove();
+          transcribe.remove();
+          const pageLevel = safeHost === document.body;
+          download.classList.toggle("shengjian-floating-control", !pageLevel);
+          transcribe.classList.toggle("shengjian-floating-control", !pageLevel);
+          download.classList.toggle("shengjian-page-floating", pageLevel);
+          transcribe.classList.toggle("shengjian-page-floating", pageLevel);
+          if (!pageLevel && typeof getComputedStyle === "function"
+              && getComputedStyle(safeHost).position === "static") {
+            safeHost.classList.add("shengjian-player-host");
+          }
+          safeHost.append(download, transcribe);
+          return;
+        }
+      } catch { /* 继续走常规 rect 校验 */ }
+    }
     try {
       const rect = download.getBoundingClientRect();
       if (rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.top < window.innerHeight) return;
@@ -1637,32 +1795,64 @@
     document.body.append(download, transcribe);
   }
 
+  let syncTimer = null;
+  let domObserver = null;
+  const teardown = () => {
+    if (disposed) return;
+    disposed = true;
+    if (syncTimer != null) clearInterval(syncTimer);
+    domObserver?.disconnect?.();
+    window.removeEventListener?.("resize", onResize);
+    window.removeEventListener?.("popstate", queueSync);
+    window.removeEventListener?.("hashchange", queueSync);
+    window.removeEventListener?.("message", acceptMainWorldCapture);
+    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
+    document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    document.removeEventListener?.("loadedmetadata", queueSync, true);
+    document.removeEventListener?.("playing", queueSync, true);
+    chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+  };
+  const onResize = () => {
+    queueSync();
+    const root = document.querySelector(".shengjian-feedback-host")?.shadowRoot;
+    if (root?.querySelector(".card.show")) positionFeedbackCard(root);
+  };
+  const onVisibilityChange = () => {
+    if (!document.hidden) queueSync();
+  };
+  const onSuperseded = (event) => {
+    if (event?.detail?.platform === "douyin" && event?.detail?.epoch !== SCRIPT_EPOCH) {
+      teardown();
+    }
+  };
+
   function queueSync() {
+    if (disposed || isContextInvalidated()) { teardown(); return; }
     if (syncQueued) return;
     syncQueued = true;
-    requestAnimationFrame(syncControls);
+    requestAnimationFrame(() => {
+      if (disposed || isContextInvalidated()) { teardown(); return; }
+      syncControls();
+    });
   }
 
   queueSync();
-  new MutationObserver(queueSync).observe(document.documentElement, {
+  domObserver = new MutationObserver(queueSync);
+  domObserver.observe(document.documentElement, {
     childList: true,
     subtree: true,
   });
-  window.addEventListener("resize", () => {
-    queueSync();
-    const root = document.querySelector('.shengjian-feedback-host')?.shadowRoot;
-    if (root?.querySelector('.card.show')) positionFeedbackCard(root);
-  }, { passive: true });
+  window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener?.("popstate", queueSync, { passive: true });
   window.addEventListener?.("hashchange", queueSync, { passive: true });
-  document.addEventListener?.("visibilitychange", () => {
-    if (!document.hidden) queueSync();
-  }, { passive: true });
+  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
+  document.addEventListener?.("visibilitychange", onVisibilityChange, { passive: true });
   document.addEventListener?.("loadedmetadata", queueSync, true);
   document.addEventListener?.("playing", queueSync, true);
   window.addEventListener("message", acceptMainWorldCapture);
-  setInterval(queueSync, 1200);
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  syncTimer = setInterval(queueSync, 1200);
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (disposed || isContextInvalidated()) { teardown(); return undefined; }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== `https://www.douyin.com/video/${activeVideo().videoId}`) return undefined;
       const submissionRejected = message.stage === "failure" && !/^[a-f0-9]{12}$/.test(String(message.taskId || ""));
@@ -1785,7 +1975,9 @@
       return true;
     }
     return undefined;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  globalThis.__shengjianDouyinCleanup = teardown;
 
   // 重载重取（先生 2026-11-18）：自动重试的重放被拒时留下意图并整页刷新；
   // 新页面就绪且拿到新鲜签名（≤FRESH_HINT_MS 或播放器在播）后自动补交。

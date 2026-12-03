@@ -5,15 +5,167 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
 import re
 import secrets
+import struct
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from engine.audio import get_ffmpeg
 from engine.video_frames import extract_frame_data_urls
 from engine.media_store import MediaStoreError
+
+_COMPAT_REQUIRED_EXTS = frozenset({
+    ".mkv", ".avi", ".flv", ".wmv", ".mov", ".ts", ".m2ts", ".mts", ".rmvb", ".vob", ".3gp",
+})
+_COMPAT_REQUIRED_FOURCCS = frozenset({
+    b"hvc1", b"hev1", b"dvh1", b"dvhe", b"mp4v", b"mp2v", b"mjpg", b"vp31",
+    b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"vc-1", b"wmv3",
+})
+_COMPAT_REQUIRED_AVC_PROFILES = frozenset({110, 122, 244})  # High 10-bit / 4:2:2 / 4:4:4
+_MP4_CONTAINER_BOXES = frozenset({b"moov", b"trak", b"mdia", b"minf", b"stbl"})
+_MIME_OVERRIDES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+_COMPAT_MAX_FILES = 20
+_COMPAT_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _iter_mp4_boxes(buf: bytes, start: int, end: int):
+    pos = start
+    while pos + 8 <= end:
+        size, box_type = struct.unpack_from(">I4s", buf, pos)
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", buf, pos + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            break
+        yield box_type, pos + header, pos + size
+        pos += size
+
+
+def _read_moov_bytes(path: Path, max_moov_bytes: int = 16 * 1024 * 1024) -> bytes | None:
+    """Seek across top-level MP4 boxes to read only the `moov` atom."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 16:
+            return None
+        with path.open("rb") as fh:
+            pos = 0
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                head = fh.read(16)
+                if len(head) < 8:
+                    break
+                size, box_type = struct.unpack_from(">I4s", head, 0)
+                header = 8
+                if size == 1:
+                    if len(head) < 16:
+                        break
+                    size = struct.unpack_from(">Q", head, 8)[0]
+                    header = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header or pos + size > file_size:
+                    break
+                if box_type == b"moov":
+                    payload_len = size - header
+                    if payload_len <= 0 or payload_len > max_moov_bytes:
+                        return None
+                    fh.seek(pos + header)
+                    return fh.read(payload_len)
+                pos += size
+    except OSError:
+        return None
+    return None
+
+
+def _parse_video_trak(moov: bytes, start: int, end: int) -> dict | None:
+    is_video = False
+    rotated = False
+    width = 0
+    height = 0
+    codec = ""
+    needs_compat = False
+    reason = ""
+
+    for btype, bstart, bend in _iter_mp4_boxes(moov, start, end):
+        if btype == b"tkhd" and bend - bstart >= 84:
+            version = moov[bstart]
+            matrix_off = bstart + (52 if version == 1 else 40)
+            if matrix_off + 20 <= bend:
+                a, b, _u, c, d = struct.unpack_from(">iiiii", moov, matrix_off)
+                if a == 0 and d == 0 and (b != 0 or c != 0):
+                    rotated = True
+        elif btype == b"mdia":
+            for mtype, mstart, mend in _iter_mp4_boxes(moov, bstart, bend):
+                if mtype == b"hdlr" and mend - mstart >= 12:
+                    if moov[mstart + 8 : mstart + 12] == b"vide":
+                        is_video = True
+                elif mtype == b"minf":
+                    for itype, istart, iend in _iter_mp4_boxes(moov, mstart, mend):
+                        if itype != b"stbl":
+                            continue
+                        for stype, sstart, send in _iter_mp4_boxes(moov, istart, iend):
+                            if stype != b"stsd" or send - sstart < 16:
+                                continue
+                            entry_pos = sstart + 8
+                            if entry_pos + 8 > send:
+                                continue
+                            esize, fourcc = struct.unpack_from(">I4s", moov, entry_pos)
+                            eend = min(send, entry_pos + esize) if esize >= 8 else send
+                            codec = fourcc.decode("ascii", "replace")
+                            if entry_pos + 36 <= eend:
+                                width, height = struct.unpack_from(">HH", moov, entry_pos + 32)
+                            if fourcc in _COMPAT_REQUIRED_FOURCCS:
+                                needs_compat = True
+                                reason = f"codec:{codec}"
+                            elif fourcc in (b"avc1", b"avc3") and entry_pos + 86 < eend:
+                                for ctype, cstart, cend in _iter_mp4_boxes(moov, entry_pos + 86, eend):
+                                    if ctype == b"avcC" and cend - cstart >= 2:
+                                        profile_idc = moov[cstart + 1]
+                                        if profile_idc in _COMPAT_REQUIRED_AVC_PROFILES:
+                                            needs_compat = True
+                                            reason = f"avc_profile:{profile_idc}"
+                                        break
+    if not is_video:
+        return None
+    if rotated and width and height:
+        width, height = height, width
+    return {"needs_compat": needs_compat, "codec": codec, "reason": reason, "width": width, "height": height}
+
+
+def inspect_video_playback(path: Path) -> dict:
+    """Inspect container & codec quickly to detect WebView2-incompatible videos (e.g. HEVC)."""
+    suffix = path.suffix.lower()
+    if suffix in _COMPAT_REQUIRED_EXTS:
+        return {"needs_compat": True, "codec": "", "reason": f"container:{suffix.lstrip('.')}", "width": 0, "height": 0}
+    if suffix not in (".mp4", ".m4v"):
+        return {"needs_compat": False, "codec": "", "reason": "", "width": 0, "height": 0}
+    moov = _read_moov_bytes(path)
+    if not moov:
+        return {"needs_compat": False, "codec": "", "reason": "", "width": 0, "height": 0}
+    for btype, bstart, bend in _iter_mp4_boxes(moov, 0, len(moov)):
+        if btype == b"trak":
+            parsed = _parse_video_trak(moov, bstart, bend)
+            if parsed is not None:
+                return parsed
+    return {"needs_compat": False, "codec": "", "reason": "", "width": 0, "height": 0}
 
 
 def byte_range(value: str, size: int) -> tuple[int, int]:
@@ -40,12 +192,17 @@ class MediaPreviewServer:
     def __init__(self, media_store, cache_dir: Path, *, ffmpeg_path: str = "") -> None:
         self.media = media_store
         self.cache_dir = Path(cache_dir)
+        self.compat_cache_dir = self.cache_dir.parent / "video-compat"
         self.ffmpeg_path = ffmpeg_path
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
         self._covers: dict[str, threading.Lock] = {}
+        self._compat_locks: dict[str, threading.Lock] = {}
+        self._probe_cache: dict[str, dict] = {}
         self._decode_slots = threading.BoundedSemaphore(2)
         self._failed_covers: set[str] = set()
+        self._failed_compat: set[str] = set()
+        self._nvenc_available: bool | None = None
         # TASK-8.17 工作台平台封面 / TASK-8.18 图集网格：仅登记桌面下载落位
         # 的图片文件（id → 文件列表），handler 只按登记表取路径，不解析任何
         # 用户输入的文件名。
@@ -105,7 +262,12 @@ class MediaPreviewServer:
                             path = registered[int(index)] if index.isdigit() and int(index) < len(registered) else None
                         else:
                             item, source = owner._source(match[2])
-                            path = owner.cover(item, source) if match[1] == "cover" else source
+                            if match[1] == "cover":
+                                path = owner.cover(item, source)
+                            elif parse_qs(parsed.query).get("compat", [""])[0] == "1":
+                                path = owner.compat_video(item, source)
+                            else:
+                                path = source
                         if path is None:
                             raise FileNotFoundError
                         # Open before headers. A missing/relocated source must
@@ -128,7 +290,8 @@ class MediaPreviewServer:
                             self.end_headers()
                             return
                         self.send_response(206 if ranged else 200)
-                        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+                        content_type = _MIME_OVERRIDES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                        self.send_header("Content-Type", content_type)
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Length", str(max(0, end - start + 1)))
                         self.send_header("Cache-Control", "private, no-store")
@@ -156,13 +319,40 @@ class MediaPreviewServer:
             self._server = server
             threading.Thread(target=server.serve_forever, name="local-video-preview", daemon=True).start()
 
+    def _inspect_cached(self, item, source: Path) -> dict:
+        try:
+            stat = source.stat()
+        except OSError:
+            return {"needs_compat": False, "codec": "", "reason": "", "width": 0, "height": 0}
+        key = f"{item['id']}:{stat.st_size}:{stat.st_mtime_ns}"
+        with self._lock:
+            cached = self._probe_cache.get(key)
+        if cached is not None:
+            return cached
+        info = inspect_video_playback(source)
+        with self._lock:
+            if len(self._probe_cache) >= 512:
+                self._probe_cache.pop(next(iter(self._probe_cache)))
+            self._probe_cache[key] = info
+        return info
+
     def urls(self, media_id: str) -> dict:
-        self._source(media_id)
+        item, source = self._source(media_id)
+        info = self._inspect_cached(item, source)
         self.start()
         port = self._server.server_address[1]
         base = f"http://127.0.0.1:{port}"
-        return {"preview_url": f"{base}/video/{media_id}?key={self._token}",
-                "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}"}
+        payload = {
+            "preview_url": f"{base}/video/{media_id}?key={self._token}",
+            "compat_url": f"{base}/video/{media_id}?key={self._token}&compat=1",
+            "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}",
+            "needs_compat": bool(info.get("needs_compat")),
+            "video_codec": str(info.get("codec") or ""),
+        }
+        if info.get("width") and info.get("height"):
+            payload["width"] = int(info["width"])
+            payload["height"] = int(info["height"])
+        return payload
 
     def _register_task_files(self, download_id: str, paths: list[Path]) -> str:
         if not re.fullmatch(r"[a-f0-9]{12,64}", download_id):
@@ -238,12 +428,123 @@ class MediaPreviewServer:
             target.write_bytes(data)
             return target
 
+    def _prune_compat_cache(self, keep: Path | None = None) -> None:
+        if not self.compat_cache_dir.is_dir():
+            return
+        files = []
+        for entry in self.compat_cache_dir.glob("*.mp4"):
+            if not re.fullmatch(r"[a-f0-9]{64}\.mp4", entry.name):
+                continue
+            try:
+                st = entry.stat()
+                files.append((st.st_mtime, st.st_size, entry))
+            except OSError:
+                continue
+        files.sort(key=lambda item: item[0])
+        total_bytes = sum(size for _, size, _ in files)
+        while files and (len(files) > _COMPAT_MAX_FILES or total_bytes > _COMPAT_MAX_BYTES):
+            _, size, victim = files.pop(0)
+            if keep is not None and victim == keep:
+                continue
+            victim.unlink(missing_ok=True)
+            total_bytes -= size
+
+    def _run_compat_ffmpeg(self, ffmpeg: str, source: Path, target: Path, *, use_nvenc: bool) -> bool:
+        # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
+        vf = "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        encoder = (
+            ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24"]
+            if use_nvenc
+            else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
+        )
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source),
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-vf", vf,
+            *encoder,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            str(target),
+        ]
+        kwargs: dict = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "timeout": 120,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(cmd, **kwargs)
+            return proc.returncode == 0 and target.is_file() and target.stat().st_size > 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def compat_video(self, item, source: Path) -> Path | None:
+        """On-demand H.264/yuv420p MP4 transcode cache for HEVC/non-WebView2 codecs."""
+        stat = source.stat()
+        fingerprint = hashlib.sha256(
+            f"compat-v2:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+        ).hexdigest()
+        target = self.compat_cache_dir / f"{fingerprint}.mp4"
+        with self._lock:
+            if fingerprint not in self._compat_locks and len(self._compat_locks) >= 256:
+                self._compat_locks.pop(next(iter(self._compat_locks)))
+            lock = self._compat_locks.setdefault(fingerprint, threading.Lock())
+        with lock:
+            if target.is_file() and target.stat().st_size > 0:
+                try:
+                    os.utime(target, None)
+                except OSError:
+                    pass
+                return target
+            if fingerprint in self._failed_compat:
+                return None
+            try:
+                ffmpeg = get_ffmpeg(self.ffmpeg_path)
+            except Exception:
+                return None
+            self.compat_cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_target = self.compat_cache_dir / f"{fingerprint}.{os.getpid()}.{threading.get_ident()}.tmp"
+            ok = False
+            try:
+                with self._decode_slots:
+                    if self._nvenc_available is not False:
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=True)
+                        if ok:
+                            self._nvenc_available = True
+                        else:
+                            tmp_target.unlink(missing_ok=True)
+                            if self._nvenc_available is None:
+                                self._nvenc_available = False
+                    if not ok:
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=False)
+                if ok:
+                    os.replace(tmp_target, target)
+                    self._prune_compat_cache(keep=target)
+                    return target
+            except OSError:
+                ok = False
+            finally:
+                tmp_target.unlink(missing_ok=True)
+            with self._lock:
+                if len(self._failed_compat) >= 256:
+                    self._failed_compat.clear()
+                self._failed_compat.add(fingerprint)
+            return None
+
     def stop(self) -> None:
         with self._lock:
             server, self._server = self._server, None
             self._task_covers.clear()
             self._covers.clear()
+            self._compat_locks.clear()
+            self._probe_cache.clear()
             self._failed_covers.clear()
+            self._failed_compat.clear()
         if server:
             server.shutdown()
             server.server_close()

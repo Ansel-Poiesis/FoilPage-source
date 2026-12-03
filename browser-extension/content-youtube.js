@@ -10,6 +10,22 @@
   // 只在顶层页面运行（iframe 内不注入，与抖音/B 站脚本一致）。
   if (window.top !== window) return;
 
+  const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
+  let disposed = false;
+  const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
+  try { globalThis.__shengjianYoutubeCleanup?.(); } catch { /* ignore */ }
+  try {
+    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
+        detail: { platform: "youtube", epoch: SCRIPT_EPOCH },
+      }));
+    }
+  } catch { /* ignore in minimal test sandboxes */ }
+  try {
+    document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill")?.forEach?.((el) => el.remove());
+  } catch { /* ignore */ }
+
   const HOST_CLASS = "shengjian-yt-host";
 
   function videoIdFromLocation() {
@@ -60,9 +76,54 @@
     return document.querySelector(".shengjian-yt-pill");
   }
 
+  function findVisibleYoutubePlayer() {
+    // YouTube SPA 从 /watch 切到 /shorts 或剧场模式时，旧容器可能保留在 DOM 中
+    // 但处于隐藏态；按优先级选当前可见的播放器外框，剧场模式下插在 #full-bleed-container
+    // 之后避免被固定高度裁切或压住播放器画面。
+    const selectors = [
+      "#full-bleed-container",
+      "#player-container-outer",
+      "#player-container",
+      "ytd-player",
+    ];
+    for (const sel of selectors) {
+      const nodes = Array.from(document.querySelectorAll?.(sel) || []);
+      const visible = nodes.find((el) => {
+        try {
+          const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+          if (cs && cs.display === "none") return false;
+          const r = el.getBoundingClientRect?.();
+          return r && r.width > 160 && r.height > 120;
+        } catch {
+          return false;
+        }
+      });
+      if (visible) return visible;
+    }
+    return document.querySelector?.("#player-container-outer, #player-container, ytd-player") || null;
+  }
+
+  function mountHost(host) {
+    const isShorts = /^\/shorts\//.test(String(location.pathname || ""));
+    const player = isShorts ? null : findVisibleYoutubePlayer();
+    if (player?.parentElement) {
+      host.classList.remove("fallback-floating");
+      if (host.parentElement !== player.parentElement || host.previousElementSibling !== player) {
+        player.parentElement.insertBefore(host, player.nextSibling);
+      }
+      return;
+    }
+    const body = document.body || document.documentElement;
+    if (body && host.parentElement !== body) body.append(host);
+    host.classList.add("fallback-floating");
+  }
+
   function ensureHost() {
     let host = findHost();
-    if (host) return host;
+    if (host) {
+      mountHost(host);
+      return host;
+    }
     host = document.createElement("div");
     host.className = HOST_CLASS;
     const pill = document.createElement("div");
@@ -111,9 +172,7 @@
       dismissPill();
     });
     host.append(pill);
-    const player = document.querySelector("#player-container-outer, #player-container, ytd-player");
-    if (player?.parentElement) player.parentElement.insertBefore(host, player.nextSibling);
-    else (document.body || document.documentElement).append(host);
+    mountHost(host);
     return host;
   }
 
@@ -310,12 +369,26 @@
     });
   }
   let lastKey = location.pathname + location.search;
+  let checkTimer = null;
+  let observer = null;
+  const teardown = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
+    if (checkTimer != null) clearInterval(checkTimer);
+    observer?.disconnect?.();
+    window.removeEventListener?.("popstate", check);
+    window.removeEventListener?.("yt-navigate-finish", check);
+    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
+    chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+  };
   const check = () => {
+    if (disposed || isContextInvalidated()) { teardown(); return; }
     const key = location.pathname + location.search;
     if (key !== lastKey) {
       lastKey = key;
       restoredVideoId = "";
-      for (const key of ["hide", "fade"]) clearTimeout(pillTimers[key]);
+      for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
       findHost()?.remove();
     }
     if (!ensureControls() && !videoIdFromLocation()) {
@@ -323,16 +396,13 @@
     }
     restoreTaskFeedback();
   };
-  check();
-  setInterval(check, 1200);
-  new MutationObserver(check).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
-  window.addEventListener("popstate", check, { passive: true });
-  window.addEventListener("yt-navigate-finish", check, { passive: true });
-
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const onSuperseded = (event) => {
+    if (event?.detail?.platform === "youtube" && event?.detail?.epoch !== SCRIPT_EPOCH) {
+      teardown();
+    }
+  };
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (disposed || isContextInvalidated()) { teardown(); return undefined; }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
       feedbackRevision++;
@@ -340,7 +410,19 @@
       sendResponse?.({ ok: true });
     }
     return undefined;
+  };
+  check();
+  checkTimer = setInterval(check, 1200);
+  observer = new MutationObserver(check);
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
   });
+  window.addEventListener("popstate", check, { passive: true });
+  window.addEventListener("yt-navigate-finish", check, { passive: true });
+  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  globalThis.__shengjianYoutubeCleanup = teardown;
 
   // Test/diagnostics hook（与 content.js / content-bili.js 一致，Node vm 可用）。
   globalThis.__shengjianYoutubeInternals = {

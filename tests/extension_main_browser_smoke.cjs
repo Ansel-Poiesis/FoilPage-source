@@ -19,6 +19,7 @@ const root = path.resolve(__dirname, '..');
   try {
     await context.route('**/*', async route => {
       const url = new URL(route.request().url());
+      if (url.protocol === 'chrome-extension:') return route.continue();
       if (url.hostname !== 'www.douyin.com') return route.abort();
       if (url.pathname === '/aweme/v1/web/aweme/detail/') {
         return route.fulfill({contentType: 'application/json', body: JSON.stringify({aweme_detail: {
@@ -81,8 +82,38 @@ const root = path.resolve(__dirname, '..');
     const unrelated = await readMedia('7695999999999999999');
     assert.equal(unrelated.mediaUrl, '');
     assert.deepEqual(unrelated.mediaCandidates, []);
+    // 真 MV3 扩展弹窗宽度回归：模拟 Chrome AutoSize 初始 200px 窄探测视口，确认
+    // chrome-extension:// 协议下 html/body 保持 448px 不坍缩、顶栏绝不重叠。
+    const extensionId = new URL(worker.url()).host;
+    const popupPage = await context.newPage({ viewport: { width: 200, height: 400 } });
+    const popupErrors = [];
+    popupPage.on('pageerror', error => popupErrors.push(error.message));
+    try {
+      await popupPage.goto(`chrome-extension://${extensionId}/popup.html`);
+      await popupPage.waitForSelector('#connectionText');
+      const popupBox = await popupPage.evaluate(() => {
+        const htmlRect = document.documentElement.getBoundingClientRect();
+        const bodyRect = document.body.getBoundingClientRect();
+        const brandRect = document.querySelector('.brand-group').getBoundingClientRect();
+        const actionsRect = document.querySelector('.topbar-actions').getBoundingClientRect();
+        return {
+          embedded: document.documentElement.classList.contains('is-embedded-viewport'),
+          htmlWidth: Math.round(htmlRect.width),
+          bodyWidth: Math.round(bodyRect.width),
+          brandRight: Math.round(brandRect.right),
+          actionsLeft: Math.round(actionsRect.left),
+        };
+      });
+      assert.equal(popupBox.embedded, false, 'real chrome-extension popup must not enter embedded-viewport clamp');
+      assert.equal(popupBox.htmlWidth, 448, `real popup html must stay 448px even from 200px initial probe: ${JSON.stringify(popupBox)}`);
+      assert.equal(popupBox.bodyWidth, 448, `real popup body must stay 448px: ${JSON.stringify(popupBox)}`);
+      assert.ok(popupBox.brandRight < popupBox.actionsLeft, `topbar brand and status must never overlap: ${JSON.stringify(popupBox)}`);
+      assert.deepEqual(popupErrors, []);
+    } finally {
+      await popupPage.close();
+    }
     assert.deepEqual(errors, []);
-    const proof = {ok: true, fixture_only: true, actual_mv3_injection: true, ...metrics,
+    const proof = {ok: true, fixture_only: true, actual_mv3_injection: true, popup_width_448: true, ...metrics,
       favorite_entries_observed: true, selected_first_and_last_retained: true,
       coalesced_batches_received: true, unrelated_video_rejected: true, page_errors: errors};
     await fs.writeFile(path.join(profile, 'acceptance.json'), JSON.stringify(proof, null, 2));

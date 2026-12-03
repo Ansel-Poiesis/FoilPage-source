@@ -92,9 +92,10 @@ async function storeClientConfig(entry) {
   return true;
 }
 
-async function selfUpdateCheck() {
+async function selfUpdateCheck(options = {}) {
+  const force = Boolean(options?.force);
   const now = Date.now();
-  if (_selfUpdateChecking || now - _selfUpdateLastCheckAt < SELF_UPDATE_CHECK_INTERVAL_MS) return false;
+  if (_selfUpdateChecking || (!force && now - _selfUpdateLastCheckAt < SELF_UPDATE_CHECK_INTERVAL_MS)) return false;
   if (hasActiveExtensionWork()) return false;
   _selfUpdateChecking = true;
   _selfUpdateLastCheckAt = now;
@@ -180,6 +181,85 @@ async function selfUpdateCheck() {
   }
 }
 void Promise.resolve().then(selfUpdateCheck);
+
+// 路线 B：弹窗「立即重载」手动入口——绕开弹窗打开与 60s 防抖限制，但仍严守
+// 「不打断进行中任务」底线；写下版本/修订标记后再延迟 80ms 触发重载，确保
+// 响应先送达弹窗。若用户加载的是旧目录而非固定安装目录，重启后弹窗会识别已尝试
+// 标记并转为「重新加载固定目录」提示，不会形成重载死循环。
+async function handleManualReloadExtension(message = {}) {
+  if (hasActiveExtensionWork()) {
+    return { ok: false, busy: true, message: "当前有进行中的任务，完成后将自动重载更新。" };
+  }
+  const saved = await chrome.storage.local.get([
+    DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY, WATCHED_TASKS_KEY, SUBMISSION_QUEUE_KEY,
+  ]);
+  if (hasRecentPersistentWork(saved)) {
+    return { ok: false, busy: true, message: "当前有进行中的任务，完成后将自动重载更新。" };
+  }
+  const now = Date.now();
+  const mine = String(chrome.runtime.getManifest?.().version || "");
+  const latest = String(message?.latest || "");
+  const revision = String(message?.revision || "");
+  const nextState = { shengjianSelfReloadAt: now };
+  if (revision) nextState.shengjianExtensionRevision = revision;
+  if (isNewerExtensionVersion(latest, mine)) {
+    nextState.shengjianSelfReloadTarget = { from: mine, to: latest };
+  }
+  await chrome.storage.local.set(nextState);
+  setTimeout(() => {
+    try { chrome.runtime.reload(); } catch { /* ignore reload failure */ }
+  }, 80);
+  return { ok: true, reloading: true };
+}
+
+// 路线 B：扩展重载/更新后，自动向已打开的 B 站 / YouTube / 抖音标签页重新注入
+// 隔离世界样式与脚本，接管旧上下文失活节点，避免必须手动按 F5 刷新视频页。
+// 严禁重注 MAIN 世界 content-main.js，避免重复包装页面 fetch/XHR。
+const REINJECT_SPECS = [
+  {
+    urls: ["https://*.bilibili.com/*", "https://bilibili.com/*"],
+    css: ["brand.css", "content-bili.css"],
+    js: ["ui-contract.js", "content-bili.js"],
+  },
+  {
+    urls: ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtu.be/*"],
+    css: ["brand.css", "content-youtube.css"],
+    js: ["ui-contract.js", "content-youtube.js"],
+  },
+  {
+    urls: ["https://*.douyin.com/*", "https://douyin.com/*"],
+    css: ["brand.css", "content.css"],
+    js: ["douyin-hosts.js", "content.js"],
+  },
+];
+
+async function reinjectSupportedVideoTabs() {
+  if (typeof chrome.scripting?.executeScript !== "function"
+      || typeof chrome.tabs?.query !== "function") return 0;
+  let count = 0;
+  for (const spec of REINJECT_SPECS) {
+    let tabs = [];
+    try {
+      const queried = await chrome.tabs.query({ url: spec.urls });
+      tabs = Array.isArray(queried) ? queried : [];
+    } catch {
+      continue;
+    }
+    for (const tab of tabs) {
+      if (typeof tab?.id !== "number" || tab.discarded) continue;
+      try {
+        if (typeof chrome.scripting.insertCSS === "function" && spec.css.length) {
+          await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: spec.css });
+        }
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: spec.js });
+        count += 1;
+      } catch {
+        // 单页可能正在跳转、受限或已关闭，忽略并继续其余标签。
+      }
+    }
+  }
+  return count;
+}
 
 const DOUYIN_DOMAIN = "douyin.com";
 const DESKTOP_EVENTS_URL = "ws://127.0.0.1:18765/v1/extension-events";
@@ -342,7 +422,12 @@ chrome.alarms?.onAlarm?.addListener?.((alarm) => {
   if (alarm?.name === FAILURE_REPORT_ALARM) void flushPendingFailureReports();
 });
 chrome.runtime?.onStartup?.addListener?.(() => void flushPendingFailureReports());
-chrome.runtime?.onInstalled?.addListener?.(() => void flushPendingFailureReports());
+chrome.runtime?.onInstalled?.addListener?.((details) => {
+  void flushPendingFailureReports();
+  if (details?.reason === "update" || details?.reason === "install") {
+    void reinjectSupportedVideoTabs().catch(() => {});
+  }
+});
 void flushPendingFailureReports();
 
 function validVideoId(value) {
@@ -497,6 +582,15 @@ function scheduleDesktopEventsReconnect() {
   }, delay);
   desktopEventsReconnectTimer?.unref?.();
 }
+function reconnectDesktopNow({ flush = true } = {}) {
+  if (desktopEventsReconnectTimer) {
+    clearTimeout(desktopEventsReconnectTimer);
+    desktopEventsReconnectTimer = null;
+  }
+  desktopEventsReconnectDelay = 5000;
+  void connectDesktopEvents().catch(() => {});
+  if (flush) void resumeBackgroundQueue().catch(() => {});
+}
 async function connectDesktopEvents() {
   if (typeof WebSocket !== "function") return;
   if (desktopEventsConnectPromise) return desktopEventsConnectPromise;
@@ -517,12 +611,17 @@ async function connectDesktopEvents() {
         if (desktopEventsReconnectTimer) clearTimeout(desktopEventsReconnectTimer);
         desktopEventsReconnectTimer = null;
         void resumeBackgroundQueue().catch(() => {});
+        void selfUpdateCheck({ force: true });
       };
       socket.onmessage = (event) => {
         let message;
         try { message = JSON.parse(String(event.data || "")); } catch { return; }
         if (message?.type === "desktop-douyin-download") {
           void handleDesktopDouyinDownload(message).catch(() => {});
+        } else if (message?.type === "extension_update") {
+          desktopConnectionState = "online";
+          desktopEventsReconnectDelay = 5000;
+          void selfUpdateCheck({ force: true });
         } else if (message?.type === "heartbeat" && socket.readyState === WebSocket.OPEN) {
           desktopConnectionState = "online";
           desktopEventsReconnectDelay = 5000;
@@ -1474,7 +1573,16 @@ chrome.alarms?.onAlarm?.addListener?.((alarm) => {
 async function status() {
   await resumeBackgroundQueue();
   let jobs = [], connected = false;
-  try { const data = await request("/v1/downloads?limit=6"); jobs = data.jobs || []; desktopConnectionState = "online"; connected = true; }
+  try {
+    const data = await request("/v1/downloads?limit=6");
+    jobs = data.jobs || [];
+    desktopConnectionState = "online";
+    connected = true;
+    if (typeof WebSocket === "function"
+        && (!desktopEventsSocket || desktopEventsSocket.readyState !== WebSocket.OPEN)) {
+      reconnectDesktopNow({ flush: false });
+    }
+  }
   catch (error) { if (isTemporaryOffline(error)) desktopConnectionState = "offline"; }
   if (connected) {
     // Failed watchers have stopped polling. Their owned receipts can outlive
@@ -1992,6 +2100,12 @@ function pageSubmissionFailure(error) {
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "shengjian-reload-extension") {
+    void handleManualReloadExtension(message)
+      .then((result) => sendResponse(result))
+      .catch(() => sendResponse({ ok: false, message: "未能触发重载，请稍后重试。" }));
+    return true;
+  }
   void selfUpdateCheck();
   if (message?.type === "shengjian-authorized-download") {
     void withExtensionOperation(() => submitAuthorizedDownload(message))
@@ -2005,15 +2119,50 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch((error) => sendResponse(pageSubmissionFailure(error)));
     return true;
   }
+  if (message?.type === "shengjian-desktop-online") {
+    reconnectDesktopNow({ flush: true });
+    sendResponse({ ok: true });
+    return true;
+  }
   if (message?.type === "shengjian-launch-attempt") {
+    // 唤醒 FoilPage 后立即结束长退避并每秒探测 /health，本地服务一就绪就立刻连回
+    // WebSocket 并冲刷队列；同时保留 20s 启动失败兜底提示定时器。
+    let probeDone = false;
+    reconnectDesktopNow({ flush: true });
+    const probeReconnect = (attempt = 0) => {
+      if (probeDone || attempt >= 18) return;
+      const timer = setTimeout(async () => {
+        if (probeDone) return;
+        if (desktopConnectionState === "online") {
+          probeDone = true;
+          reconnectDesktopNow({ flush: true });
+          return;
+        }
+        try {
+          await health();
+          probeDone = true;
+          reconnectDesktopNow({ flush: true });
+          return;
+        } catch { /* 仍在启动中 */ }
+        probeReconnect(attempt + 1);
+      }, 1000);
+      timer?.unref?.();
+    };
+    probeReconnect(0);
     // A desktop that started but still needs pairing must not report a failed launch.
     void (async () => {
       await new Promise(resolve => setTimeout(resolve, 20000));
-      if (desktopConnectionState === "online") return;
+      probeDone = true;
+      if (desktopConnectionState === "online") {
+        reconnectDesktopNow({ flush: true });
+        return;
+      }
       try {
         await health();
+        reconnectDesktopNow({ flush: true });
         return;
       } catch { /* 仍离线 */ }
+      if (message?.source === "popup") return;
       await notifyTabs(
         "未能自动启动 FoilPage：请从开始菜单手动打开 FoilPage（刚安装/更新过的话，重启浏览器后再试）。暂存的任务会在连接恢复后自动提交。",
         true, null, "failure",
@@ -2057,4 +2206,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // 测试/诊断钩子：挂在 MV3 service worker 全局上，页面脚本不可达；
 // 仅供扩展运行时与 Node 测试夹具动态 import 后调用。
-globalThis.__shengjianBackgroundInternals = { safeRelativeFilename, flushPendingImports, restoreWatchedTasks, submissionFailureNotice };
+globalThis.__shengjianBackgroundInternals = {
+  safeRelativeFilename, flushPendingImports, restoreWatchedTasks,
+  submissionFailureNotice, handleManualReloadExtension, reinjectSupportedVideoTabs,
+};

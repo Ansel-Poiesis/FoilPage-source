@@ -212,7 +212,7 @@ window.Videos = (() => {
     if (grid) grid.classList.toggle('is-batch-mode', batchMode);
     if (toggle) {
       toggle.hidden = !visibleIdList.length;
-      toggle.textContent = batchMode ? '完成批量管理' : '批量管理';
+      toggle.textContent = batchMode ? '退出管理' : '批量管理';
       toggle.setAttribute('aria-pressed', String(batchMode));
     }
     if (bar) bar.hidden = !batchMode;
@@ -554,29 +554,209 @@ window.Videos = (() => {
       if (serial !== playRequest || AppState.currentView !== "videos" || currentItems.get(item.id)?.available !== true) return;
       const url = result?.ok && mediaUrl(result.preview_url);
       if (!url || url.startsWith("data:")) { setStatus(result?.error || "视频暂时无法打开",true); return; }
-      const mask = openModal(result.title || item.title || "视频", '<video class="video-player" controls playsinline preload="metadata"></video><div class="video-player-state" role="status"></div>');
+      const compatUrl = result?.compat_url ? mediaUrl(result.compat_url) : "";
+      const needsCompat = result?.needs_compat === true && Boolean(compatUrl);
+      const mask = openModal(
+        result.title || item.title || "视频",
+        '<div class="video-stage"><video class="video-player" controls playsinline preload="metadata"></video><div class="video-player-state" role="status"></div></div>'
+      );
+      mask.classList.add("is-video-player");
+      const dialog = mask.querySelector(".modal");
+      dialog.classList.add("is-video-player");
+      const stage = mask.querySelector(".video-stage");
       const video = mask.querySelector("video"), status = mask.querySelector(".video-player-state");
-      activePlayer = {id:item.id,node:video};
-      // 显式按内在比例定尺寸（先生 2026-10-25「有声无画」修复的一部分）：
-      // 不放大、不整宽黑框，loadedmetadata 后一次性算好宽高，避免 WebView2
-      // 对 width/height:auto 视频的渲染边角。
+      const playerEvents = new AbortController();
+      const { signal } = playerEvents;
+      let watchdogTimer = null, idleTimer = null;
+      let usingCompat = needsCompat;
+      let compatAttempted = needsCompat;
+      const cleanup = () => {
+        clearTimeout(watchdogTimer); watchdogTimer = null;
+        clearTimeout(idleTimer); idleTimer = null;
+        playerEvents.abort();
+        if (activePlayer?.node === video) activePlayer = null;
+      };
+      mask._onClose = cleanup;
+      activePlayer = { id: item.id, node: video };
+
+      const setPlayerState = (message, { alert = false, showExternal = false } = {}) => {
+        if (!status.isConnected) return;
+        status.replaceChildren();
+        status.classList.toggle("is-alert", Boolean(alert));
+        status.setAttribute("role", alert ? "alert" : "status");
+        if (!message) {
+          dialog.classList.remove("has-player-state");
+          return;
+        }
+        dialog.classList.add("has-player-state");
+        const copy = document.createElement("span");
+        copy.className = "video-player-state-text";
+        copy.textContent = message;
+        status.append(copy);
+        if (showExternal && item.source_path) {
+          const extBtn = document.createElement("button");
+          extBtn.type = "button";
+          extBtn.className = "btn small video-external-btn";
+          extBtn.textContent = "用系统播放器打开";
+          extBtn.onclick = () => openExternalPlayer(item);
+          status.append(extBtn);
+        }
+      };
+
+      const viewportBounds = () => ({
+        maxW: Math.max(160, Math.floor(window.innerWidth - 44)),
+        maxH: Math.max(120, Math.floor(window.innerHeight - 44)),
+      });
+
+      const fitStagePlaceholder = (vw, vh) => {
+        if (!vw || !vh || !stage.isConnected) return;
+        const { maxW, maxH } = viewportBounds();
+        const scale = Math.min(1, maxW / vw, maxH / vh);
+        stage.style.width = Math.max(240, Math.round(vw * scale)) + "px";
+        stage.style.height = Math.max(136, Math.round(vh * scale)) + "px";
+      };
+
+      // 无边框自适应比例：按实际画面比例贴合当前视口（零滚动条、不放大极小视频、随窗口缩放重算）。
       const fitPlayer = () => {
         const vw = video.videoWidth, vh = video.videoHeight;
-        const bodyWidth = video.parentElement?.clientWidth || 0;
-        if (!vw || !vh || !bodyWidth) return;
-        const maxHeight = Math.round(window.innerHeight * 0.72);
-        let width = Math.min(bodyWidth, vw), height = width * vh / vw;
-        if (height > maxHeight) { height = maxHeight; width = Math.min(bodyWidth, height * vw / vh); }
-        video.style.width = Math.round(width) + "px";
-        video.style.height = Math.round(height) + "px";
+        if (!vw || !vh || !video.isConnected) return;
+        const { maxW, maxH } = viewportBounds();
+        const scale = Math.min(1, maxW / vw, maxH / vh);
+        const width = Math.max(1, Math.round(vw * scale));
+        const height = Math.max(1, Math.round(vh * scale));
+        stage.style.width = "";
+        stage.style.height = "";
+        video.style.width = width + "px";
+        video.style.height = height + "px";
       };
-      video.addEventListener("loadedmetadata", fitPlayer);
-      video.src = url;
+
+      const revealChrome = () => {
+        clearTimeout(idleTimer);
+        dialog.classList.remove("is-ui-idle");
+        if (!video.paused && !video.ended) {
+          idleTimer = setTimeout(() => {
+            if (dialog.isConnected && !video.paused && !video.ended) {
+              dialog.classList.add("is-ui-idle");
+            }
+          }, 1600);
+        }
+      };
+
+      const syncPlayChrome = () => {
+        const playing = !video.paused && !video.ended;
+        dialog.classList.toggle("is-playing", playing);
+        clearTimeout(idleTimer);
+        // 开播即进入纯净无边框画面，避免遮挡竖屏视频顶部字幕；移动指针、暂停或键盘聚焦关闭按钮时再浮现顶栏。
+        dialog.classList.toggle("is-ui-idle", playing);
+      };
+
+      const switchToCompat = () => {
+        if (compatAttempted || !compatUrl || !video.isConnected || serial !== playRequest) return false;
+        compatAttempted = true;
+        usingCompat = true;
+        clearTimeout(watchdogTimer);
+        setPlayerState("当前视频编码不兼容，正在准备兼容画面…");
+        video.pause();
+        video.removeAttribute("poster");
+        video.src = compatUrl;
+        video.load();
+        video.play().catch(() => {
+          if (video.isConnected && !video.error) setPlayerState("点击播放开始观看");
+        });
+        return true;
+      };
+
+      const checkBlackOrFrozen = () => {
+        if (!video.isConnected || serial !== playRequest) return;
+        const missingFrame = video.readyState >= 1 && (video.videoWidth === 0 || video.videoHeight === 0);
+        const frozenFrame = (
+          !video.paused && !video.ended && video.currentTime > 0.6 && video.readyState >= 2 &&
+          typeof video.getVideoPlaybackQuality === "function" &&
+          video.getVideoPlaybackQuality().totalVideoFrames === 0
+        );
+        if (!missingFrame && !frozenFrame) return;
+        if (switchToCompat()) return;
+        if (usingCompat && missingFrame) {
+          const msg = item.source_path
+            ? "未检测到可显示的视频画面，可尝试用系统播放器打开"
+            : "未检测到可显示的视频画面";
+          setPlayerState(msg, { alert: true, showExternal: true });
+        }
+      };
+
+      // 优先用后端探测尺寸（或卡片封面比例）在转码/首帧前稳住舞台比例，消除跳动。
+      const hintW = Number(result.width) || 0, hintH = Number(result.height) || 0;
+      if (hintW > 0 && hintH > 0) {
+        fitStagePlaceholder(hintW, hintH);
+      } else if (needsCompat) {
+        const coverImg = button.querySelector("img");
+        if (coverImg?.naturalWidth && coverImg?.naturalHeight) {
+          const factor = Math.max(1, 720 / Math.max(coverImg.naturalWidth, coverImg.naturalHeight));
+          fitStagePlaceholder(Math.round(coverImg.naturalWidth * factor), Math.round(coverImg.naturalHeight * factor));
+        }
+      }
+
+      video.addEventListener("loadedmetadata", () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          fitPlayer();
+        } else {
+          checkBlackOrFrozen();
+        }
+      }, { signal });
+      video.addEventListener("loadeddata", () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          fitPlayer();
+          if (usingCompat) setPlayerState("");
+        } else {
+          checkBlackOrFrozen();
+        }
+      }, { signal });
+      video.addEventListener("playing", () => {
+        syncPlayChrome();
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          fitPlayer();
+          setPlayerState("");
+        }
+        clearTimeout(watchdogTimer);
+        watchdogTimer = setTimeout(checkBlackOrFrozen, 900);
+      }, { signal });
+      video.addEventListener("timeupdate", checkBlackOrFrozen, { signal });
+      video.addEventListener("pause", syncPlayChrome, { signal });
+      video.addEventListener("ended", syncPlayChrome, { signal });
+      video.addEventListener("error", () => {
+        if (switchToCompat()) return;
+        const msg = item.source_path
+          ? "视频暂时无法在内置播放器解码，可尝试用系统播放器打开"
+          : "视频暂时无法播放，请检查文件";
+        setPlayerState(msg, { alert: true, showExternal: true });
+      }, { signal });
+
+      window.addEventListener("resize", () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) fitPlayer();
+        else if (hintW > 0 && hintH > 0 && stage.style.width) fitStagePlaceholder(hintW, hintH);
+      }, { signal });
+      dialog.addEventListener("pointermove", revealChrome, { signal });
+      dialog.addEventListener("focusin", revealChrome, { signal });
+      dialog.addEventListener("keydown", (event) => {
+        if (event.code === "Space" && document.activeElement === dialog) {
+          event.preventDefault();
+          if (video.paused) video.play().catch(() => {});
+          else video.pause();
+        }
+      }, { signal });
+
       const poster = mediaUrl(result.thumbnail_url || item.thumbnail_url);
       if (poster) video.poster = poster;
       video.setAttribute("aria-label", result.title || item.title || "视频播放");
-      video.addEventListener("error", () => { status.textContent = "视频暂时无法播放，请检查文件"; status.setAttribute("role","alert"); });
-      video.play().catch(() => { if (video.isConnected && !video.error) status.textContent = "点击播放开始观看"; });
+      if (needsCompat) {
+        setPlayerState("正在准备兼容画面，请稍候…");
+        video.src = compatUrl;
+      } else {
+        video.src = url;
+      }
+      video.play().catch(() => {
+        if (video.isConnected && !video.error && !needsCompat) setPlayerState("点击播放开始观看");
+      });
       setStatus("");
     } catch (_) { if (serial === playRequest) setStatus("视频暂时无法打开，请重试",true); }
     finally { if (button.isConnected) button.disabled = item.available !== true || deleting.has(item.id); }
@@ -871,7 +1051,7 @@ window.Videos = (() => {
     catalogLoaded = false;
     host.innerHTML = '<div class="videos-layout"><div class="videos-toolbar"><span id="videosStatus" class="videos-status" role="status" aria-live="polite"></span></div><div class="videos-content"><div id="videoGrid" class="video-grid" aria-label="已下载的视频"></div><div id="videosReadState" class="media-read-state" role="status" aria-live="polite" hidden><span class="media-read-symbol" aria-hidden="true">'+playIcon+'</span><h2>正在读取视频</h2><p>正在整理本地视频与封面</p><button class="btn small" type="button" hidden>重新读取</button></div></div></div>';
     const toolbar = host.querySelector('.videos-toolbar');
-    toolbar.insertAdjacentHTML('afterbegin', '<div class="video-browse-tools"><div class="video-filter-bar"><select id="videoAvailabilityFilter" class="video-filter-select" aria-label="视频筛选"><option value="available">可播放</option><option value="all">全部视频</option><option value="missing">文件已缺失</option></select><button id="videoBatchToggle" class="btn ghost small" type="button" aria-pressed="false" hidden>批量管理</button></div></div><div id="videoBatchBar" class="video-batch-bar" hidden><span id="videoBatchCount" class="video-batch-count">已选 0 项</span><div class="video-batch-actions"><button id="videoBatchAllBtn" class="btn ghost small" type="button">全选当前</button><button id="videoBatchTranscribeBtn" class="btn primary small" type="button" disabled>批量转写</button><button id="videoBatchDeleteBtn" class="btn danger small" type="button" disabled>批量删除</button></div></div><div id="videoMissingBanner" class="video-missing-banner" hidden><span>以下记录的本地原文件已不在原路径。可单独重新定位，或一键清理失效索引（保留转写任务与文本库）。</span><button id="cleanMissingVideosBtn" class="btn danger small" type="button">清理全部失效记录</button></div>');
+    toolbar.insertAdjacentHTML('afterbegin', '<div class="video-browse-tools"><div class="video-filter-bar"><select id="videoAvailabilityFilter" class="video-filter-select" aria-label="视频筛选"><option value="available">可播放</option><option value="all">全部视频</option><option value="missing">文件已缺失</option></select><button id="videoBatchToggle" class="btn ghost small" type="button" aria-pressed="false" hidden>批量管理</button></div><div id="videoBatchBar" class="video-batch-bar" hidden><span id="videoBatchCount" class="video-batch-count">已选 0 项</span><div class="video-batch-actions"><button id="videoBatchAllBtn" class="btn ghost small" type="button">全选当前</button><button id="videoBatchTranscribeBtn" class="btn primary small" type="button" disabled>批量转写</button><button id="videoBatchDeleteBtn" class="btn danger small" type="button" disabled>批量删除</button></div></div></div><div id="videoMissingBanner" class="video-missing-banner" hidden><span>以下记录的本地原文件已不在原路径。可单独重新定位，或一键清理失效索引（保留转写任务与文本库）。</span><button id="cleanMissingVideosBtn" class="btn danger small" type="button">清理全部失效记录</button></div>');
     const grid = document.getElementById('videoGrid');
     for (const event of ['wheel', 'pointerdown', 'keydown']) grid.addEventListener(event, stopLocating, {passive: true});
     const filterSelect = document.getElementById('videoAvailabilityFilter');

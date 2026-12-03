@@ -165,6 +165,7 @@ _CAPTURE_DIAGNOSTIC_REASONS = {
     "live_or_ad",
     "no_player_target",
     "invisible_container",
+    "controls_overlap",
 }
 _CAPTURE_URL_SOURCES = {"", "player", "captured_media", "play_endpoint", "controls_sync", "offline_queue"}
 _DOWNLOAD_FAILURE_PHASES = {
@@ -1478,16 +1479,29 @@ class LocalApiServer:
                     # Text heartbeats dispatch a JS message event often enough
                     # to keep the MV3 worker alive; task events are pushed over
                     # the same authenticated socket immediately.
+                    last_ext_sig = (_bundled_extension_latest(), _bundled_extension_revision())
+                    heartbeat_seconds = float(getattr(owner, "_extension_heartbeat_seconds", 20.0))
                     while owner.running:
-                        ready, _, _ = select.select([client], [], [], 20)
+                        ready, _, _ = select.select([client], [], [], heartbeat_seconds)
                         if not owner.running:
                             break
                         if ready:
                             if _read_websocket_client_frame(client) is None:
                                 break
                         else:
-                            with write_lock:
-                                client.sendall(_websocket_frame(b'{"type":"heartbeat"}'))
+                            cur_ext_sig = (_bundled_extension_latest(), _bundled_extension_revision())
+                            if cur_ext_sig != last_ext_sig and any(cur_ext_sig):
+                                last_ext_sig = cur_ext_sig
+                                payload = json.dumps({
+                                    "type": "extension_update",
+                                    "extension_latest": cur_ext_sig[0],
+                                    "extension_revision": cur_ext_sig[1],
+                                }, separators=(",", ":")).encode("utf-8")
+                                with write_lock:
+                                    client.sendall(_websocket_frame(payload))
+                            else:
+                                with write_lock:
+                                    client.sendall(_websocket_frame(b'{"type":"heartbeat"}'))
                 except (OSError, ValueError):
                     # Re-pairing may close this socket as select starts.
                     pass
